@@ -53,7 +53,7 @@ Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottel
 | Imagename | Beschreibung |
 | ------------- | ------------- |
 | **ESP32 Images:**    | **tasmota32xx_ottelo.zip** |
-| tasmota32_ottelo_tas / _tc       | Generic ESP32, mit Ethernet Support |
+| tasmota32_ottelo_tas / _tc       | Generic ESP32, mit Ethernet Support (auch WT32-ETH01) |
 | tasmota32x_ottelo_tas / _tc      | ESP32 Variante z.B. c3, c6, s2, s3, solo1, p4, p4r3 (solo1, s3, p4, p4r3 mit Ethernet Support; p4r3 nur als _tc) |
 | | |
 | **ESP8266 Images:** | **tasmota8266_bundle_ottelo.zip** |
@@ -195,7 +195,7 @@ ESP32 (Scripter-Variante `_tas`):
 `pio run -e tasmota32s3_ottelo_tas`  
 `pio run -e tasmota32c3_ottelo_tas`  
 `pio run -e tasmota32c6_ottelo_tas`  
-`pio run -e tasmota32solo1_ottelo_tas`   (für ESP32-S1 Single Core z.B. WT32-ETH01 v1.1)  
+`pio run -e tasmota32solo1_ottelo_tas`   (nur für Single-Core-Chips ESP32-S0WD / U4WDH. Welcher Chip drin ist, zeigt `Status 2` → `Hardware`. Ein ESP32-D0WD, z.B. auf dem WT32-ETH01, ist Dual Core → `tasmota32_ottelo_*`)  
 `pio run -e tasmota32p4_ottelo_tas`  
 
 ESP32 (TinyC-Variante `_tc`):  

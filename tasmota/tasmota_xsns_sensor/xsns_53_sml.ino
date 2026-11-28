@@ -2180,13 +2180,16 @@ void sml_shift_in(uint32_t meters, uint32_t shard) {
           if (calculated_crc == extracted_crc) {
             cp->crcfinecnt++;
             //AddLog(LOG_LEVEL_INFO, PSTR("SML: CRC ok"));
-            if (len > mp->sbsiz) {
-              len = mp->sbsiz;
-            }
-            for (uint16_t i=8; i<=cp->teleendpos - 8 - mp->sbsiz; i++) {
+            // ottelo: scan up to the end sequence. The old bound (teleendpos - 8 - sbsiz) skipped
+            // every entry in the last sbsiz bytes, e.g. 16.7.0 at the end of an Iskra MT691 list
+            // (images issue #75); the copy length is clamped per entry instead.
+            uint16_t dend = cp->teleendpos - 7;   // first byte of 1B 1B 1B 1B 1A
+            for (uint16_t i = 8; i < dend; i++) {
               if (cp->crcbuff[i] == SML_SYNC || ((mp->flag & NO_SYNC_FLG) != 0)) {
-                if (i+len > cp->teleendpos) len--;
-                memcpy(mp->sbuff, &cp->crcbuff[i],len);
+                uint16_t n = dend - i;
+                if (n > mp->sbsiz) n = mp->sbsiz;
+                memset(mp->sbuff, 0, mp->sbsiz);  // no bytes of the previous entry behind a short one
+                memcpy(mp->sbuff, &cp->crcbuff[i], n);
                 SML_Decode(meters);
               }
             }

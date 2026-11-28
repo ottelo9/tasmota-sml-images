@@ -94,7 +94,13 @@ PEMs (DER + RSA CRT components).
 
 ## Own patches in gemu's overlays
 
-None since `69c57e6b3` (21.10.2026, TinyC 1.6.74): gemu took over the Domoticz
+- `xsns_53_sml.ino`, `sml_shift_in()`, CRC path (`=soC`): the decode loop ran only to
+  `teleendpos - 8 - sbsiz` and skipped every entry in the last `sbsiz` bytes (16.7.0 of an
+  Iskra MT691 missing, images issue #75, 27.11.2026). Ours scans up to the end sequence
+  and clamps the copy per entry (marked `ottelo:`). The same loop is in official Tasmota.
+  Reported to gemu; drop the patch when his file has the fix - re-check on every adoption.
+
+Before that none since `69c57e6b3` (21.10.2026, TinyC 1.6.74): gemu took over the Domoticz
 values by unit (`xsns_53_sml.ino`, `b47f6fa1c`) and the OTA fix (a torn-down
 slot is not saved again before the restart, `tc_persist_save()` refuses without
 heap, `73763c524`; plus Andreas' `started` guard: a never-started program does
