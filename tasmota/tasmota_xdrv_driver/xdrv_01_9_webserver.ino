@@ -521,6 +521,8 @@ static void WebGetArg(const char* arg, char* out, size_t max) {
 
 /*-------------------------------------------------------------------------------------------*/
 
+void ExecuteWebCommand(char* svalue, uint32_t source = SRC_WEBGUI);
+
 String AddWebCommand(const char* command, const char* arg, const char* dflt) {
 /*
   // OK but fixed max argument
@@ -561,6 +563,13 @@ String AddWebCommand(const char* command, const char* arg, const char* dflt) {
     result += FPSTR(dflt);
   }
   else if (!(StrCaseStr_P(command, PSTR("Password")) && (len < 5))) {
+    if (strpbrk(param.c_str(), ";{}")) {
+      // Backlog would end this command at a ';' or join it to the next at an unpaired '{', so run it now
+      result.remove(0, 1);                       // Skip leading ';'
+      result += param;
+      ExecuteWebCommand((char*)result.c_str());
+      return String();
+    }
     result += param;
   }
   return result;
@@ -583,7 +592,6 @@ void ShowWebSource(uint32_t source) {
 
 /*-------------------------------------------------------------------------------------------*/
 
-void ExecuteWebCommand(char* svalue, uint32_t source = SRC_WEBGUI);
 void ExecuteWebCommand(char* svalue, uint32_t source) {
   ShowWebSource(source);
   TasmotaGlobal.last_source = source;
@@ -739,6 +747,14 @@ void WebserverStartSocket(void) {
 void WifiManagerBegin(bool reset_only) {
   // setup AP
   if (!Web.initial_config) { AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_WIFI D_WCFG_2_WIFIMANAGER " " D_ACTIVE_FOR_3_MINUTES)); }
+
+  int channel = WIFI_SOFT_AP_CHANNEL;
+  if ((channel < 1) || (channel > 13)) { channel = 1; }
+
+  // Name the AP as it is turned on: WifiSetMode() first would bring it up under
+  // the SDK default name (ESP_ and the AP MAC) for its delay(100)
+  // bool softAP(const char* ssid, const char* passphrase = NULL, int channel = 1, int ssid_hidden = 0, int max_connection = 4);
+  WiFi.softAP(TasmotaGlobal.hostname, WIFI_AP_PASSPHRASE, channel, 0, 1);
   if (!TasmotaGlobal.global_state.wifi_down) {
     WifiSetMode(WIFI_AP_STA);
     AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_WIFI D_WIFIMANAGER_SET_ACCESSPOINT_AND_STATION));
@@ -750,12 +766,6 @@ void WifiManagerBegin(bool reset_only) {
   //StopWebserver();
 
   DnsServer = new DNSServer();
-
-  int channel = WIFI_SOFT_AP_CHANNEL;
-  if ((channel < 1) || (channel > 13)) { channel = 1; }
-
-  // bool softAP(const char* ssid, const char* passphrase = NULL, int channel = 1, int ssid_hidden = 0, int max_connection = 4);
-  WiFi.softAP(TasmotaGlobal.hostname, WIFI_AP_PASSPHRASE, channel, 0, 1);
   delay(500); // Without delay I've seen the IP address blank
   /* Setup the DNS server redirecting all the domains to the apIP */
   DnsServer->setErrorReplyCode(DNSReplyCode::NoError);
@@ -807,7 +817,7 @@ void PollDnsWebserver(void) {
   // budget, drop the connection before writing a single byte.
   ws_send_armed = false;
 #endif
-  if (Webserver) { Webserver->handleClient(); }
+  if (Webserver && Web.state) { Webserver->handleClient(); }   // handleClient() costs a delay(1)
 }
 
 /*********************************************************************************************/
@@ -838,16 +848,21 @@ bool HttpCheckPriviledgedAccess(bool autorequestauth = true) {
       referer.toUpperCase();
       String hostname = TasmotaGlobal.hostname;
       hostname.toUpperCase();
+      hostname += "/";   // Fix GHSA-v6w4-vfv4-g4jr
+      String localip = WiFi.localIP().toString();
+      localip += "/";    // Fix GHSA-v6w4-vfv4-g4jr
       // TODO rework if IPv6
-      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(WiFi.localIP().toString()) == 7)) {
+      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(localip) == 7)) {
         return true;
       }
-//#if defined(ESP32) && CONFIG_IDF_TARGET_ESP32 && defined(USE_ETHERNET)
 #if defined(ESP32) && defined(USE_ETHERNET)
       hostname = EthernetHostname();
       hostname.toUpperCase();
+      hostname += "/";   // Fix GHSA-v6w4-vfv4-g4jr
+      localip = EthernetLocalIP().toString();
+      localip += "/";    // Fix GHSA-v6w4-vfv4-g4jr
       // TODO rework if IPv6
-      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(EthernetLocalIP().toString()) == 7)) {
+      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(localip) == 7)) {
         return true;
       }
 #endif  // USE_ETHERNET
@@ -896,6 +911,22 @@ void WSSend(int code, int ctype, const String& content)
   Webserver->send(code, GetTextIndexed(ct, sizeof(ct), ctype, kContentTypes), content);
 }
 
+// Write all of buf to client. A short write only happens after a send timeout
+// without progress or when the connection closes, so the remainder is retried
+// while progress is made. Returns false, with the client stopped, if incomplete.
+bool WSClientWrite(WiFiClient &client, const uint8_t *buf, size_t len) {
+  while (len > 0) {
+    size_t n = client.write(buf, len);
+    if ((0 == n) || (n > len)) {
+      client.stop();                               // Incomplete response
+      return false;
+    }
+    buf += n;
+    len -= n;
+  }
+  return true;
+}
+
 /*********************************************************************************************\
  * HTTP Content Chunk handler
 \*********************************************************************************************/
@@ -914,6 +945,7 @@ void WSContentBegin(int code, int ctype) {
 /*-------------------------------------------------------------------------------------------*/
 
 void _WSContentSend(const char* content, size_t size) {  // Lowest level sendContent for all core versions
+  if (0 == size) { return; }                       // Empty content would end a chunked response, WSContentEnd() owns that
 #ifdef ESP32
   // Feed the loop Task-WDT per chunk. A large page (e.g. /zeiten ~59 KB) is built and
   // chunk-sent inside ONE handleClient() call (one loop() iteration), so on a slow or
@@ -961,7 +993,12 @@ void WSContentFlush(void) {
 void _WSContentSendBufferChunk_P(const char* content) {
   int len = strlen_P(content);
   if (len < CHUNKED_BUFFER_SIZE) {                 // Append chunk buffer with small content
-    Web.chunk_buffer += (const __FlashStringHelper *)content;
+    if (!Web.chunk_buffer.concat((const __FlashStringHelper *)content)) {
+      // Out of heap: buffer is unchanged, send both directly instead of losing content
+      WSContentFlush();
+      _WSContentSend(content, len);
+      return;
+    }
     len = Web.chunk_buffer.length();
   }
   if (len >= CHUNKED_BUFFER_SIZE) {                // Either content or chunk buffer is oversize
@@ -985,11 +1022,13 @@ void WSContentSendRaw_P(const char* content) {     // Content sent without forma
 /*-------------------------------------------------------------------------------------------*/
 
 void WSContentSend(const char* content, size_t size) {
-  // To speed up transmission use chunked buffer if possible
-  if (size < CHUNKED_BUFFER_SIZE) {
+  if (0 == size) { return; }
+  // To speed up transmission use chunked buffer if possible, unless content is binary (contains '\0')
+  if ((size < CHUNKED_BUFFER_SIZE) && (nullptr == memchr(content, '\0', size))) {
     // Terminate non-terminated content
     char buffer[size +1];
-    strlcpy(buffer, content, sizeof(buffer));      // Terminate with '\0'
+    memcpy(buffer, content, size);                 // Content may not be terminated (log lines end with '\1')
+    buffer[size] = '\0';                           // Terminate with '\0'
     _WSContentSendBufferChunk_P(buffer);
   } else {
     WSContentFlush();                              // Flush chunk buffer
@@ -1285,9 +1324,21 @@ void WSContentEnd(void) {
 
   // Fix UDP response #23613
   if (Webserver->isChunked()) {
-    const char *footer_empty = "0\r\n\r\n";
-    Webserver->client().write(footer_empty, 5);      // Signal end of chunked content in one write (doesn't clear core _chunked)
-    delay(5);
+    Webserver->endChunked();                         // Signal end of chunked content in one checked write, clears core _chunked (#25321)
+#ifdef ESP32
+    delay(5);                                      // ESP32 stop() closes at once, ESP8266 stop() already waits for ACK
+#endif  // ESP32
+  }
+
+  // Discard unread request data (e.g. a CRLF after a POST body). lwIP sends a RST instead
+  // of a FIN when closing with unread received data, and the client then drops the end
+  // of the response. Bounded so a client that keeps sending cannot hold us here.
+  uint8_t discard[32];
+  uint32_t discarded = 0;
+  while ((discarded < 1024) && (Webserver->client().available() > 0)) {
+    int n = Webserver->client().read(discard, sizeof(discard));
+    if (n <= 0) { break; }
+    discarded += n;
   }
 
   Webserver->client().stop();
@@ -2653,10 +2704,26 @@ void HandleWifiConfiguration(void) {
       UdpDisconnect();
 #endif  // USE_EMULATION
       int n = WiFi.scanNetworks(true);
-      while(n<0){
+#ifdef ESP32
+      // The driver refuses to start a scan while the station is connecting (esp_wifi_scan_start fails at
+      // once) and, with a SSID that does not exist, the core reconnects forever, so the scan never starts.
+      // Stop the reconnection and try again; Tasmota reconnects on its own schedule once the page is served.
+      if ((WIFI_SCAN_FAILED == n) && (WL_CONNECTED != WiFi.status())) {
+        WiFi.disconnect();
+        for (uint32_t retry = 0; (WIFI_SCAN_FAILED == n) && (retry < 3); retry++) {
+          delay(200);
+          n = WiFi.scanNetworks(true);
+        }
+      }
+#endif  // ESP32
+      // Wait only while the scan runs. WIFI_SCAN_FAILED (-2) is final: scanComplete() keeps returning it,
+      // so waiting for n >= 0 never ended and froze the main loop (web, MQTT, rules) until a restart.
+      uint32_t scan_started = millis();
+      while ((WIFI_SCAN_RUNNING == n) && (!TimeReached(scan_started + 10000))) {
         delay(50); // some magic number - maybe non optimal
         n = WiFi.scanComplete();
       }
+      if (n < 0) { n = 0; }  // Scan failed or took too long: show the page without the list of networks
       AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_WIFI D_SCAN_DONE));
 
       if (0 == n) {
@@ -3080,7 +3147,9 @@ void HandleBackupConfiguration(void) {
   Webserver->sendHeader(F("Content-Disposition"), attachment);
 
   WSSend(200, CT_APP_STREAM, "");
-  myClient.write((const char*)settings_buffer, config_len);
+  if (!WSClientWrite(myClient, settings_buffer, config_len)) {
+    AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_HTTP "Backup configuration incomplete"));
+  }
 
   SettingsBufferFree();
 }
@@ -3364,9 +3433,18 @@ void HandleInformation(void) {
     ESP_getHeapFragmentation());
 #endif // USE_GT911
   if (UsePSRAM()) {
+#ifdef D_TASMOTA_PSRAMMODE
+    WSContentSend_P(PSTR("}1" D_PSR_MAX_MEMORY "}2%d KB (" D_TASMOTA_PSRAMMODE ")"), ESP.getPsramSize() / 1024);
+#else
     WSContentSend_P(PSTR("}1" D_PSR_MAX_MEMORY "}2%d KB"), ESP.getPsramSize() / 1024);
+#endif  // D_TASMOTA_PSRAMMODE
     WSContentSend_P(PSTR("}1" D_PSR_FREE_MEMORY "}2%d KB"), ESP.getFreePsram() / 1024);
   }
+#ifdef D_TASMOTA_PSRAMMODE
+  else {
+    WSContentSend_P(PSTR("}1" D_PSR_MAX_MEMORY "}2" "0 KB (" D_TASMOTA_PSRAMMODE ")"));
+  }
+#endif  // D_TASMOTA_PSRAMMODE
   WSContentSeparatorIFat();
   uint32_t cur_part = ESP_PARTITION_SUBTYPE_APP_FACTORY;   // 0
   const esp_partition_t *running_ota = esp_ota_get_running_partition();
@@ -3625,6 +3703,7 @@ void HandleUploadLoop(void) {
   static uint32_t upload_size;
   static bool upload_error_signalled;
 
+  if (!WebAuthenticate()) { return; }
   if (!HttpCheckPriviledgedAccess(false)) { return; }
   if (UPL_NONE == Web.upload_file_type) { return; }  // Invalid or no file type so bail out
 
@@ -4157,8 +4236,8 @@ bool CaptivePortal(void) {
     AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_HTTP D_REDIRECTED));
 
     Webserver->sendHeader(F("Location"), String(F("http://")) + IPGetListeningAddressStr(), true);
-    WSSend(302, CT_PLAIN, "");  // Empty content inhibits Content-length header so we have to close the socket ourselves.
-    Webserver->client().stop();  // Stop is needed because we sent no content length
+    WSSend(302, CT_PLAIN, "");  // Sends "Content-Length: 0"
+    Webserver->client().stop();  // Close now instead of waiting for the client to close
     return true;
   }
   return false;
@@ -4722,7 +4801,7 @@ void CmndWebColor(void) {
 void CmndWebSensor(void) {
   if (XdrvMailbox.index < MAX_XSNS_DRIVERS) {
     if (XdrvMailbox.payload >= 0) {
-      bitWrite(Settings->sensors[1][XdrvMailbox.index / 32], XdrvMailbox.index % 32, XdrvMailbox.payload &1);
+      XsnsSensorSet(1, XdrvMailbox.index, XdrvMailbox.payload &1);
     }
   }
   Response_P(PSTR("{\"" D_CMND_WEBSENSOR "\":"));

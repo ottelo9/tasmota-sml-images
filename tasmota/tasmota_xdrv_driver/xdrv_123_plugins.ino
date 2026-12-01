@@ -117,6 +117,7 @@ extern FS *ffsp;
 
 // Forward declaration so the command table can reference it.
 void Blib_test(void);
+void Mcpwm_selftest(void);
 
 //  command line commands
 const char kModuleCommands[] PROGMEM = "|"// no Prefix
@@ -128,7 +129,8 @@ const char kModuleCommands[] PROGMEM = "|"// no Prefix
   "dump" "|"
   "chkpt" "|"
   "hbn" "|"
-  "blibtest"
+  "blibtest" "|"
+  "mcpwmt"
   ;
 
 void (* const ModuleCommand[])(void) PROGMEM = {
@@ -137,6 +139,7 @@ void (* const ModuleCommand[])(void) PROGMEM = {
    ,&BinDir_list
 #endif
    ,&Blib_test
+   ,&Mcpwm_selftest
 };
 
 #ifdef ESP32
@@ -644,7 +647,7 @@ bool     I2cSetDevice(uint32_t addr, uint8_t bus = 0)                           
 void (* const MODULE_JUMPTABLE[])(void) PROGMEM = {
   JMPTBL&Wire,
 #ifdef ESP32
-#ifdef USE_I2C_BUS2
+#if defined(USE_I2C_BUS2) || (MAX_I2C > 1)   // the core's own test for a second bus (support_a_i2c.ino); USE_I2C_BUS2 alone was only set in the P4 build, so on the S3 a plugin on bus 2 talked to Wire
   JMPTBL&Wire1,
 #else
   JMPTBL&Wire,
@@ -1885,6 +1888,14 @@ static bool tmod_i2s_umic(uint32_t sel, uint32_t p1, uint32_t *rv) {
 }
 #endif  // USE_USB_HOST_AUDIO
 
+// Classic ESP32 with a camera: esp32-camera drives I2S0 (DVP), so audio MUST NOT take port 0 (I2S_NUM_AUTO picks the first free one = 0 and
+// breaks the picture). Fixed to port 1 there; everywhere else the driver picks (28.11.2026, audio on the AI-Thinker cam .112).
+#if defined(CONFIG_IDF_TARGET_ESP32) && (defined(USE_WEBCAM) || defined(USE_TINYC_CAMERA))
+#define PLG_I2S_PORT I2S_NUM_1
+#else
+#define PLG_I2S_PORT I2S_NUM_AUTO
+#endif
+
 uint32_t tmod_i2s(uint32_t sel, uint32_t p1) {
 I2S_PARS *i2cp = (I2S_PARS *) p1;
 
@@ -1924,26 +1935,32 @@ sel &= 0xff;
 #ifdef ESP32
       {
 #ifdef USE_WEBCAM        
-      i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+      i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(PLG_I2S_PORT, I2S_ROLE_MASTER);
 #else
-      i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+      i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(PLG_I2S_PORT, I2S_ROLE_MASTER);
 #endif
 // Allocate channels
       chan_cfg.auto_clear = true;
+      esp_err_t ierr = ESP_OK, e2;
       if (i2cp->pdm_clk >= 0) {
         // PDM mic needs separate I2S port - TX and RX on different ports
-        i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, nullptr);
+        e2 = i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, nullptr); if (e2 != ESP_OK) ierr = e2;
         if (i2cp->din >= 0) {
-          i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+          i2s_chan_config_t rx_chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(PLG_I2S_PORT, I2S_ROLE_MASTER);
           rx_chan_cfg.auto_clear = true;
-          i2s_new_channel(&rx_chan_cfg, nullptr, (i2s_chan_handle_t*)&i2cp->rxhandle);
+          e2 = i2s_new_channel(&rx_chan_cfg, nullptr, (i2s_chan_handle_t*)&i2cp->rxhandle); if (e2 != ESP_OK) ierr = e2;
         }
       } else if (i2cp->din >= 0) {
         // STD mode - TX and RX can share same port (duplex)
-        i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, (i2s_chan_handle_t*)&i2cp->rxhandle);
+        e2 = i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, (i2s_chan_handle_t*)&i2cp->rxhandle); if (e2 != ESP_OK) ierr = e2;
       } else {
         // TX only
-        i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, nullptr);
+        e2 = i2s_new_channel(&chan_cfg, (i2s_chan_handle_t*)&i2cp->txhandle, nullptr); if (e2 != ESP_OK) ierr = e2;
+      }
+      if (ierr != ESP_OK || !i2cp->txhandle) {
+        // port not available (on a classic ESP32 with camera the fixed port 1; the camera driver owns I2S0): say so instead of staying silent
+        AddLog(LOG_LEVEL_INFO, PSTR("I2S: no channel on port %d (err 0x%x): port in use? audio not started"), (int)PLG_I2S_PORT, (unsigned)ierr);
+        return 0;
       }
 
       i2s_slot_mode_t channels;
@@ -2216,6 +2233,145 @@ bool tmod_I2cWrite8Bus(uint32_t addr, uint32_t reg, uint32_t val, uint32_t bus) 
 bool tmod_I2cWrite0(uint32_t addr, uint32_t reg, uint32_t bus) { return I2cWrite0(addr, reg, bus); }
 bool tmod_I2cReadBuffer0(uint32_t addr, uint8_t *buf, uint32_t len, uint32_t bus) { return I2cReadBuffer0(addr, buf, len, bus); }
 
+// ---- MCPWM for plugins (ext_call 14..17), 27.11.2026 (MuShibo FOC plugin) ----
+// 6PWM = 3 complementary pairs per MCPWM group (S3: 2 groups). Centre aligned, dead time per edge, software brake (soft fault) that
+// forces all six outputs low. The IDF calls run HERE (host), never in the plugin; the plugin only passes a RAM config / handle.
+#if defined(ESP32) && defined(SOC_MCPWM_SUPPORTED)
+#include "driver/mcpwm_prelude.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
+
+typedef struct {
+  mcpwm_timer_handle_t timer;
+  mcpwm_oper_handle_t oper[3];
+  mcpwm_cmpr_handle_t cmp[3];
+  mcpwm_gen_handle_t gen[3][2];
+  mcpwm_fault_handle_t fault;
+  uint32_t half;        // timer peak value = max compare value
+  uint8_t braked;
+} TMOD_MCPWM;
+
+#define TMOD_MCPWM_RES_HZ    40000000UL   // timer resolution (group clock 160 MHz / 4)
+#ifndef TMOD_MCPWM_DT_TICKS_PER_US
+#define TMOD_MCPWM_DT_TICKS_PER_US 40     // dead time tick = timer resolution 40 MHz (measured with `mcpwmt` on .186, 27.11.2026: 80 was 2x too long)
+#endif
+
+static void tmod_mcpwm_delete(uint32_t h) {
+  TMOD_MCPWM *m = (TMOD_MCPWM*)h;
+  if (!m) return;
+  if (m->timer) { mcpwm_timer_start_stop(m->timer, MCPWM_TIMER_STOP_EMPTY); }
+  for (int i = 0; i < 3; i++) {
+    for (int k = 0; k < 2; k++) if (m->gen[i][k]) mcpwm_del_generator(m->gen[i][k]);
+    if (m->cmp[i]) mcpwm_del_comparator(m->cmp[i]);
+    if (m->oper[i]) mcpwm_del_operator(m->oper[i]);
+  }
+  if (m->fault) mcpwm_del_fault(m->fault);
+  if (m->timer) { mcpwm_timer_disable(m->timer); mcpwm_del_timer(m->timer); }
+  free(m);
+}
+
+// parameter is an address, not MCPWM_CFG*: the Arduino prototype generator hoists prototypes above the typedef
+static uint32_t tmod_mcpwm_setup(uint32_t cfg_addr) {
+  MCPWM_CFG *c = (MCPWM_CFG*)cfg_addr;
+  if (!c || c->unit > 1) return 0;
+  TMOD_MCPWM *m = (TMOD_MCPWM*)calloc(1, sizeof(TMOD_MCPWM));
+  if (!m) return 0;
+  uint32_t freq = c->freq_hz ? c->freq_hz : 20000;
+  uint32_t period = (TMOD_MCPWM_RES_HZ / freq) & ~1UL;     // up-down: peak = period / 2
+  m->half = period / 2;
+  mcpwm_timer_config_t tc = {};
+  tc.group_id = c->unit; tc.clk_src = MCPWM_TIMER_CLK_SRC_DEFAULT; tc.resolution_hz = TMOD_MCPWM_RES_HZ;
+  tc.count_mode = MCPWM_TIMER_COUNT_MODE_UP_DOWN; tc.period_ticks = period;
+  if (mcpwm_new_timer(&tc, &m->timer) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
+  mcpwm_soft_fault_config_t sf = {};
+  if (mcpwm_new_soft_fault(&sf, &m->fault) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
+  uint32_t dt = ((uint32_t)c->dead_ns * TMOD_MCPWM_DT_TICKS_PER_US) / 1000;
+  if (dt < 1) dt = 1;                                      // 0 would switch the dead time module (and the inverted low side) off
+  for (int i = 0; i < 3; i++) {
+    int ph = c->pin[2*i], pl = c->pin[2*i+1];
+    if (ph < 0 || pl < 0) continue;                         // phase unused
+    mcpwm_operator_config_t oc = {}; oc.group_id = c->unit;
+    mcpwm_comparator_config_t cc = {}; cc.flags.update_cmp_on_tez = true;
+    mcpwm_generator_config_t gh = {}; gh.gen_gpio_num = ph;
+    mcpwm_generator_config_t gl = {}; gl.gen_gpio_num = pl;
+    if (mcpwm_new_operator(&oc, &m->oper[i]) != ESP_OK
+     || mcpwm_operator_connect_timer(m->oper[i], m->timer) != ESP_OK
+     || mcpwm_new_comparator(m->oper[i], &cc, &m->cmp[i]) != ESP_OK
+     || mcpwm_new_generator(m->oper[i], &gh, &m->gen[i][0]) != ESP_OK
+     || mcpwm_new_generator(m->oper[i], &gl, &m->gen[i][1]) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
+    mcpwm_comparator_set_compare_value(m->cmp[i], m->half);   // duty 0
+    // high side: high from the up-count compare to the down-count compare (high time = 2 * (half - cmp))
+    mcpwm_generator_set_actions_on_compare_event(m->gen[i][0],
+      MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   m->cmp[i], MCPWM_GEN_ACTION_HIGH),
+      MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, m->cmp[i], MCPWM_GEN_ACTION_LOW),
+      MCPWM_GEN_COMPARE_EVENT_ACTION_END());
+    // low side = inverted high side, dead time on both edges (rising delay on A, falling delay on the inverted B)
+    mcpwm_dead_time_config_t d1 = {}; d1.posedge_delay_ticks = dt;
+    mcpwm_dead_time_config_t d2 = {}; d2.negedge_delay_ticks = dt; d2.flags.invert_output = true;
+    mcpwm_generator_set_dead_time(m->gen[i][0], m->gen[i][0], &d1);
+    mcpwm_generator_set_dead_time(m->gen[i][0], m->gen[i][1], &d2);
+    // software brake: both outputs low (the brake stage sits after the dead time module)
+    mcpwm_brake_config_t bc = {}; bc.fault = m->fault; bc.brake_mode = MCPWM_OPER_BRAKE_MODE_OST;
+    mcpwm_operator_set_brake_on_fault(m->oper[i], &bc);
+    for (int k = 0; k < 2; k++) {
+      mcpwm_generator_set_actions_on_brake_event(m->gen[i][k],
+        MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW),
+        MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW),
+        MCPWM_GEN_BRAKE_EVENT_ACTION_END());
+    }
+  }
+  if (mcpwm_timer_enable(m->timer) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
+  mcpwm_soft_fault_activate(m->fault);                      // start BRAKED: all low until the plugin enables
+  m->braked = 1;
+  mcpwm_timer_start_stop(m->timer, MCPWM_TIMER_START_NO_STOP);
+  return (uint32_t)m;
+}
+
+static void tmod_mcpwm_duty(uint32_t h, uint32_t uv, uint32_t w) {
+  TMOD_MCPWM *m = (TMOD_MCPWM*)h;
+  if (!m) return;
+  uint32_t d[3] = { uv >> 16, uv & 0xffff, w & 0xffff };
+  for (int i = 0; i < 3; i++) {
+    if (m->cmp[i]) mcpwm_comparator_set_compare_value(m->cmp[i], m->half - ((d[i] * m->half) >> 16));
+  }
+}
+
+// on = 0: brake (all six low, hi-Z for the TMC6300 gate drivers); on = 1: release. Returns 0 = ok, else an esp_err_t.
+static int32_t tmod_mcpwm_enable(uint32_t h, uint32_t on) {
+  TMOD_MCPWM *m = (TMOD_MCPWM*)h;
+  if (!m) return -1;
+  if (!on) {
+    if (!m->braked) mcpwm_soft_fault_activate(m->fault);
+    m->braked = 1;
+    return 0;
+  }
+  if (m->braked) {
+    for (int i = 0; i < 3; i++) {
+      if (!m->oper[i]) continue;
+      esp_err_t e = mcpwm_operator_recover_from_fault(m->oper[i], m->fault);
+      if (e != ESP_OK) return (int32_t)e;
+    }
+    m->braked = 0;
+  }
+  return 0;
+}
+#else
+static void tmod_mcpwm_delete(uint32_t) {}
+static uint32_t tmod_mcpwm_setup(uint32_t) { return 0; }
+static void tmod_mcpwm_duty(uint32_t, uint32_t, uint32_t) {}
+static int32_t tmod_mcpwm_enable(uint32_t, uint32_t) { return -1; }
+#endif  // ESP32 && SOC_MCPWM_SUPPORTED
+
+static void tmod_i2c_clock(uint32_t bus, uint32_t hz) {
+#ifdef USE_I2C
+#if defined(ESP32) && (MAX_I2C > 1)
+  if (bus) { Wire1.setClock(hz); return; }
+#endif
+  Wire.setClock(hz);
+#endif
+}
+
 // jt[219] — ONE selector-dispatched slot so the frozen JMPTBL grows by
 // a single entry, not once per helper. Adding a future helper = a new
 // `case` here; NEVER a new jt slot. All args/return are uint32_t-wide
@@ -2226,6 +2382,7 @@ bool tmod_I2cReadBuffer0(uint32_t addr, uint8_t *buf, uint32_t len, uint32_t bus
 //   sel 1 I2cRead16LE(a,r,bus)     5 I2cReadS16_LE(a,r,bus)
 //   sel 2 CalcTempHumToDew(t,h)    (a,b = float bits)
 //   sel 3 TempUnit()              6 PressureUnit() -> const char*
+//   sel 13 micros()  14 mcpwm_setup(cfg*)  15 mcpwm_duty(h,u<<16|v,w)  16 mcpwm_enable(h,on)  17 mcpwm_delete(h)  18 i2c_clock(bus,hz)
 int32_t tmod_ext_call(uint32_t sel, uint32_t a, uint32_t b, uint32_t c) {
   switch (sel) {
     case 0: return (int32_t)(uint8_t)  I2cRead8((uint8_t)a, (uint8_t)b, (uint8_t)c);
@@ -2249,6 +2406,12 @@ int32_t tmod_ext_call(uint32_t sel, uint32_t a, uint32_t b, uint32_t c) {
     case 10: return (int32_t) SqrtInt((uint32_t)a);
     case 11: return (int32_t) GetPin((uint32_t)a);
     case 12: DigitalWrite((uint32_t)a,(uint32_t)b,(uint32_t)c); return 0; // void
+    case 13: return (int32_t)(uint32_t) esp_timer_get_time();            // micros()
+    case 14: return (int32_t) tmod_mcpwm_setup(a);            // MCPWM 6PWM setup -> handle
+    case 15: tmod_mcpwm_duty(a, b, c); return 0;                          // duty u<<16|v, w (16 bit)
+    case 16: return tmod_mcpwm_enable(a, b);                              // 0 = brake, 1 = release
+    case 17: tmod_mcpwm_delete(a); return 0;
+    case 18: tmod_i2c_clock(a, b); return 0;                              // I2C clock of bus a
   }
   return 0;
 }
@@ -2437,7 +2600,7 @@ uint32_t tmod_serialdispatch(uint32_t sel, uint32_t p1, uint32_t p2, uint32_t p3
       break;
 #endif
 
-#ifdef ESP32
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C5)       // C5: the arduino-libs ship no legacy twai_* driver (18.11.2026)
     case 70:
       return twai_driver_install((twai_general_config_t *)p1, (twai_timing_config_t*)p2, (twai_filter_config_t*)p3);
     case 71:
@@ -4646,6 +4809,45 @@ void Blib_test(void) {
   // 16-bit hex showed "3926" only).
   Response_P(PSTR("{\"blibtest\":{\"name\":\"%s\",\"len\":%d,\"result\":%d,\"hex\":\"%08x\"}}"),
              name, len, result, (uint32_t)result);
+}
+
+
+// Console command: mcpwmt <unit 0|1> <pinH> <pinL> [freq_hz] [dead_ns] [duty_percent]
+// Self-test of the MCPWM helper without a motor: one complementary pair on two free GPIOs; the pins are read back in a tight loop.
+// Prints per mille high-side / low-side high, both-high (must be 0 = no shoot-through) and both-low (= dead time share), then the
+// same after brake (all low expected). Use it to correct TMOD_MCPWM_DT_TICKS_PER_US (both-low should be ~ 2 * dead_ns * freq).
+void Mcpwm_selftest(void) {
+#if defined(ESP32) && defined(SOC_MCPWM_SUPPORTED)
+  int unit = 0, ph = -1, pl = -1, freq = 20000, dead = 500, duty = 50;
+  if (XdrvMailbox.data) sscanf(XdrvMailbox.data, "%d %d %d %d %d %d", &unit, &ph, &pl, &freq, &dead, &duty);
+  if (ph < 0 || pl < 0) { ResponseCmndChar((char*)"Usage: mcpwmt <unit 0|1> <pinH> <pinL> [freq_hz] [dead_ns] [duty%]"); return; }
+  MCPWM_CFG cfg; memset(&cfg, 0, sizeof(cfg));
+  for (int i = 0; i < 6; i++) cfg.pin[i] = -1;
+  cfg.pin[0] = ph; cfg.pin[1] = pl; cfg.unit = unit; cfg.freq_hz = freq; cfg.dead_ns = dead;
+  uint32_t h = tmod_mcpwm_setup((uint32_t)&cfg);
+  if (!h) { Response_P(PSTR("{\"mcpwmt\":\"setup failed\"}")); return; }
+  gpio_input_enable((gpio_num_t)ph); gpio_input_enable((gpio_num_t)pl);
+  uint32_t ud = (uint32_t)duty * 65535 / 100;
+  tmod_mcpwm_duty(h, (ud << 16) | ud, ud);
+  int32_t en = tmod_mcpwm_enable(h, 1);
+  esp_rom_delay_us(2000);
+  uint32_t nh = 0, nl = 0, nb = 0, n0 = 0, N = 30000;
+  for (uint32_t i = 0; i < N; i++) {
+    int a = gpio_get_level((gpio_num_t)ph), b = gpio_get_level((gpio_num_t)pl);
+    nh += a; nl += b; if (a && b) nb++; if (!a && !b) n0++;
+    esp_rom_delay_us(1 + (i % 3));                          // irregular sampling against the PWM period
+  }
+  uint32_t bh = 0, bl = 0;
+  tmod_mcpwm_enable(h, 0);
+  esp_rom_delay_us(500);
+  for (uint32_t i = 0; i < 2000; i++) { bh += gpio_get_level((gpio_num_t)ph); bl += gpio_get_level((gpio_num_t)pl); }
+  int32_t en2 = tmod_mcpwm_enable(h, 1);
+  tmod_mcpwm_delete(h);
+  Response_P(PSTR("{\"mcpwmt\":{\"duty\":%d,\"enable\":%d,\"H_permille\":%d,\"L_permille\":%d,\"bothHigh_permille\":%d,\"bothLow_permille\":%d,\"afterBrake_H\":%d,\"afterBrake_L\":%d,\"reenable\":%d}}"),
+    duty, en, nh * 1000 / N, nl * 1000 / N, nb * 1000 / N, n0 * 1000 / N, bh, bl, en2);
+#else
+  Response_P(PSTR("{\"mcpwmt\":\"no MCPWM on this chip\"}"));
+#endif
 }
 
 // iniz 1 module

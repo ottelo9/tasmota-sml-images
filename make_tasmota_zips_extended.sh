@@ -10,8 +10,9 @@
 # - zippt nur neu, wenn eine Image-Datei neuer ist als das vorhandene ZIP;
 #   ein veraltetes ZIP wird vorher geloescht (keine Altlasten im Archiv)
 #
-# Erwartetes Layout: alle .bin / .bin.gz / .factory.bin liegen im aktuellen
-# Arbeitsverzeichnis (typisch nach `cp build_output/firmware/* .`).
+# Erwartetes Layout: Aufruf in build_output/firmware. Die Images liegen dort in
+# ESP32/ bzw. ESP8266/ (sort_firmware.py) oder direkt im Ordner (aeltere Builds,
+# tasmota-minimal aus der offiziellen Umgebung). Im ZIP stehen sie ohne Ordner.
 
 set -euo pipefail
 
@@ -35,11 +36,21 @@ zip_is_current() {
     return 0
 }
 
+# --- Datei suchen: ESP32/, ESP8266/ oder direkt im Arbeitsverzeichnis ---
+find_fw() {
+    local f="$1"
+    for d in ESP32 ESP8266 .; do
+        if [ -f "$d/$f" ]; then echo "$d/$f"; return 0; fi
+    done
+    echo "$f"   # nicht gefunden: Name unveraendert, der Aufrufer meldet ihn
+}
+
 # --- Hilfsfunktion: ZIP nur erstellen, wenn alle Quellen existieren ---
 create_zip() {
     local zip_name="$1"
     shift
-    local files=("$@")
+    local files=()
+    for f in "$@"; do files+=("$(find_fw "$f")"); done
 
     echo ""
     echo "=== Erstelle $zip_name ==="
@@ -62,7 +73,7 @@ create_zip() {
         return 0
     fi
 
-    if zip -9 "$OUTPUT_DIR/$zip_name" "${files[@]}"; then
+    if zip -j -9 "$OUTPUT_DIR/$zip_name" "${files[@]}"; then
         echo "Erstellt: $OUTPUT_DIR/$zip_name"
         return 0
     else
@@ -83,6 +94,7 @@ create_zip_optional() {
     echo "=== Erstelle $zip_name (tolerant) ==="
 
     for f in "$@"; do
+        f="$(find_fw "$f")"
         if [ -f "$f" ]; then
             present+=("$f")
         else
@@ -100,7 +112,7 @@ create_zip_optional() {
         return 0
     fi
 
-    if zip -9 "$OUTPUT_DIR/$zip_name" "${present[@]}"; then
+    if zip -j -9 "$OUTPUT_DIR/$zip_name" "${present[@]}"; then
         echo "Erstellt: $OUTPUT_DIR/$zip_name  (${#present[@]} Dateien)"
         return 0
     else

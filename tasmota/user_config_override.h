@@ -116,6 +116,7 @@
 #undef USE_DGR_LIGHT_SEQUENCE
 #undef USE_SERIAL_BRIDGE  //https://tasmota.github.io/docs/Serial-to-TCP-Bridge/#serial-to-tcp-bridge
 #undef USE_ENERGY_DUMMY
+#undef USE_LOCATION       //neu in 16.0.0.7: Standort/Lage des Geräts (+2k). Latitude/Longitude für Sonnenauf-/untergang bleiben (dann über xdrv_09_timers)
 
 // diese Treiber/Features sind !nicht! im ESP8266-1M,-4M und -1M-Shelly Image inkludiert, sondern nur 1M-Energy oder ESP32
 #if ( defined(TASMOTA1M_OTTELO) || defined(TASMOTA1M_SHELLY_OTTELO) || defined(TASMOTA4M_OTTELO))

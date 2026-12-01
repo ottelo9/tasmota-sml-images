@@ -127,6 +127,16 @@ typedef struct {
   uint32_t xCoreID;
 } TASKPARS;
 
+// MCPWM (6PWM, complementary pairs with dead time) for plugins: jt[219] ext_call 14..17. MUST live in RAM (calloc), never PROGMEM.
+// pin[0..5] = U high, U low, V high, V low, W high, W low (-1 = phase unused). dead_ns: dead time per edge.
+typedef struct {
+  int8_t pin[6];
+  uint8_t unit;        // MCPWM group 0 or 1 (S3: two groups = two motors)
+  uint8_t pad;
+  uint16_t dead_ns;
+  uint32_t freq_hz;    // PWM frequency, default 20000
+} MCPWM_CFG;
+
 typedef struct {
   int8_t mclk;
   int8_t bclk;

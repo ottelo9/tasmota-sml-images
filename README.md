@@ -149,12 +149,13 @@ In meinen Tasmota Images ist ein Partition-Manager eingebaut — du brauchst kei
 In der user_config_override.h findet ihr eine Liste mit Features/Treibern (#define bzw. #undef), die ich für meine ESP Tasmota Images/Firmware verwende und auf ottelo.jimdofree.com zum Download anbiete. Die hier hochgeladenen Dateien können euch dabei helfen, ein eigenes angepasstes Tasmota Image für euren ESP mit Gitpod (oder Visual Studio) zu erstellen, wenn ihr mit dem ESP ein Stromzähler über ein Lesekopf auslesen wollt (SML) oder eine smarte Steckdose mit Energiemessfunktion (SonOff, Gosund, Shelly) habt und ihr die Liniendiagramme (Google Chart Script) für den Verbrauch haben wollt. Das passende Script findet ihr in meinem anderen Repo https://github.com/ottelo9/tasmota-sml-script.  
 
 ### Wie verwenden?
-Die Dateien aus meinem Repo in euer Tasmota Projektverzeichnis (Tasmota 16.0.0) von Visual Studio Code kopieren und überschreiben!! Basis ist der offizielle [Tasmota Source](https://github.com/arendst/Tasmota) in der jeweiligen Release-Version. (Liste kann unvollständig sein)
+Die Dateien aus meinem Repo in euer Tasmota Projektverzeichnis (Tasmota 16.0.0.7) von Visual Studio Code kopieren und überschreiben!! Basis ist der offizielle [Tasmota Source](https://github.com/arendst/Tasmota), und zwar genau der Entwicklungsstand, den auch gemu verwendet: aktuell Commit [`4b7991798`](https://github.com/arendst/Tasmota/archive/4b799179817724507f32945329b3c4abb86176bf.zip) (16.0.0.7, 28.11.2026). Am besten in einen neuen, leeren Ordner entpacken, nicht über eine ältere Version kopieren - sonst bleiben dort gelöschte Dateien liegen. (Liste kann unvollständig sein)
 
 **A) Meine Build-Konfiguration** (die braucht ihr immer)
 - TasmotaProjekt/`tasmota/user_config_override.h` — alle Features/Treiber (#define / #undef) + die `_tas`/`_tc`-Variantenlogik
 - TasmotaProjekt/`platformio_tasmota_cenv.ini` — meine Build-Umgebungen (envs) mit `lib_ignore`, Partitionen, `-D`-Flags
 - TasmotaProjekt/`safeboot_alias.py` — holt beim Kompilieren das offizielle Safeboot für die .factory Images (muss mit kopiert werden)
+- TasmotaProjekt/`sort_firmware.py` — sortiert die fertigen Images in `build_output/firmware/ESP32` bzw. `ESP8266` (muss mit kopiert werden)
 - TasmotaProjekt/`ccache_wrapper.py` — siehe [ccache](#compile-zeit-reduzieren-mit-ccache-optional-aber-sehr-empfohlen) weiter unten (muss mit kopiert werden, auch wenn ihr ccache nicht nutzt)
 - Boards und Partitionstabellen bringt das offizielle Tasmota mit, eigene braucht es nicht mehr.
   Bei PSRAM-Problemen auf dem S3 auf `esp32s3-qio` umstellen, siehe [Issue 32](https://github.com/ottelo9/tasmota-sml-script/issues/32) (Kommentar dazu steht in `platformio_tasmota_cenv.ini`)
@@ -187,7 +188,7 @@ Die Safeboot Images (kommen in die .factory Images, wie ein Bootloader) müssen 
 
 Bei den ESP32-Images mit Bluetooth-Funk (ESP32, C3, C6, S3, SOLO1) ist Bluetooth im SDK abgeschaltet (`[bt_off]` in `platformio_tasmota_cenv.ini`). Dafür baut PlatformIO das ESP-IDF selbst, der erste Build je Chip dauert deshalb ein paar Minuten länger.
 
-Die einzelnen Images werden so erstellt (landen dann im Ordner build_output). Suffix `_tas` = Scripter, `_tc` = TinyC:  
+Die einzelnen Images werden so erstellt (landen dann im Ordner build_output/firmware/ESP32 bzw. ESP8266). Suffix `_tas` = Scripter, `_tc` = TinyC:  
 
 ESP32 (Scripter-Variante `_tas`):  
 `pio run -e tasmota32_ottelo_tas`        (Generic ESP32)  
@@ -307,19 +308,19 @@ Tasmota's `platformio.ini` setzt `build_cache_dir = .cache` — das ist PIO's ei
 
 ### Release-ZIPs erstellen mit `make_tasmota_zips_extended.sh`
 
-Nach dem Bauen aller Envs liegen die Firmware-Dateien (`*.bin`, `*.factory.bin`, `*.bin.gz`) in `Tasmota-xxx/build_output/firmware/`. Das mitgelieferte [`make_tasmota_zips_extended.sh`](make_tasmota_zips_extended.sh) erstellt daraus die Release-ZIPs pro Plattform und Variante.
+Nach dem Bauen aller Envs liegen die Firmware-Dateien (`*.bin`, `*.factory.bin`, `*.bin.gz`) in `Tasmota-xxx/build_output/firmware/ESP32/` bzw. `.../ESP8266/` (sortiert von `sort_firmware.py`, gleiche Aufteilung wie `ota_firmware/`). Das mitgelieferte [`make_tasmota_zips_extended.sh`](make_tasmota_zips_extended.sh) erstellt daraus die Release-ZIPs pro Plattform und Variante.
 
 **Verwendung:**
 
 1. Script in das Firmware-Output-Verzeichnis kopieren:
    ```bash
    cp /pfad/zu/tasmota-sml-images/make_tasmota_zips_extended.sh \
-      ~/Tasmota-16.0.0/build_output/firmware/
+      ~/Tasmota-16.0.0.7/build_output/firmware/
    ```
 
 2. Ins Verzeichnis wechseln und ausführen:
    ```bash
-   cd ~/Tasmota-16.0.0/build_output/firmware
+   cd ~/Tasmota-16.0.0.7/build_output/firmware
    chmod +x make_tasmota_zips_extended.sh
    ./make_tasmota_zips_extended.sh
    ```
@@ -528,4 +529,4 @@ Und natürlich beim restlichen [Tasmota Entwickler-Team](https://tasmota.github.
 
 Die Images sind Builds von Tasmota und stehen damit unter der [GPL-3.0](LICENSE).
 
-Der zugehörige Quelltext ist das offizielle [Tasmota](https://github.com/arendst/Tasmota) 16.0.0 plus die Overlay-Dateien dieser Repo. Die meisten Overlays stammen aus dem Zweig `universal` von [gemu2015/Sonoff-Tasmota](https://github.com/gemu2015/Sonoff-Tasmota); den genauen Commit nennt `gemu2015 Repo Update.txt`.
+Der zugehörige Quelltext ist das offizielle [Tasmota](https://github.com/arendst/Tasmota) 16.0.0.7 (Commit `4b7991798`) plus die Overlay-Dateien dieser Repo. Die meisten Overlays stammen aus dem Zweig `universal` von [gemu2015/Sonoff-Tasmota](https://github.com/gemu2015/Sonoff-Tasmota); den genauen Commit nennt `gemu2015 Repo Update.txt`.

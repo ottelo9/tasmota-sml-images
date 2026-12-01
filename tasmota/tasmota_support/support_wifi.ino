@@ -65,17 +65,44 @@ const uint8_t WIFI_RETRY_OFFSET_SEC = WIFI_RETRY_SECONDS;  // seconds
 //     mdns_netif_action(new_sta, MDNS_EVENT_ENABLE_IP4);
 //     mdns_netif_action(new_sta, MDNS_EVENT_ENABLE_IP6);
 // }
+// mDNS (esp-protocols 1.15.x) caches the esp_netif_t pointer in s_esp_netifs[].netif.
+// mdns_priv_pcb_disable() clears it, but pcb_if_deinit() -> join_group(false) -> mdns_priv_get_esp_netif()
+// refills it while the netif still exists. After the netif is destroyed the cache holds a dangling pointer,
+// and the next ENABLE (GOT_IP) crashes in esp_netif_is_netif_up() (tcpip_thread, join_group).
+// Fix: remember the handle and post DISABLE again AFTER the netif is gone. That run finds the pcb already
+// off, never reaches join_group() and leaves the cache cleared. The queue is FIFO so it precedes ENABLE.
+// Fork 21.11.2026: Builds with USE_EEBUS_HEMS (and TinyC, Berry, scripter, ...) start mDNS outside
+// USE_DISCOVERY, so the guard is simply ESP32. Without a running mDNS server mdns_netif_action() does nothing.
+#if defined(ESP32)
+#include "mdns.h"
+#define WIFI_MDNS_NETIF_CLEANUP
+static esp_netif_t *WifiMdnsLastSta = nullptr;
+#endif
+void WifiMDNSAfterNetifDestroyed(void)
+{
+#ifdef WIFI_MDNS_NETIF_CLEANUP
+  if (WifiMdnsLastSta) {
+    mdns_netif_action(WifiMdnsLastSta, MDNS_EVENT_DISABLE_IP4);
+#ifdef USE_IPV6
+    mdns_netif_action(WifiMdnsLastSta, MDNS_EVENT_DISABLE_IP6);
+#endif // USE_IPV6
+    WifiMdnsLastSta = nullptr;
+  }
+#endif // WIFI_MDNS_NETIF_CLEANUP
+}
+
 void WifiMDNSBeforeDisconnect(void)
 {
-#if defined(ESP32) && defined(USE_DISCOVERY)
+#ifdef WIFI_MDNS_NETIF_CLEANUP
   esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
   if (sta) {
+      WifiMdnsLastSta = sta;
       mdns_netif_action(sta, MDNS_EVENT_DISABLE_IP4);
 #ifdef USE_IPV6
       mdns_netif_action(sta, MDNS_EVENT_DISABLE_IP6);
 #endif // USE_IPV6
   }
-#endif // defined(ESP32) && defined(USE_DISCOVERY)
+#endif // WIFI_MDNS_NETIF_CLEANUP
 }
 
 void WifiMDNSAfterReconnectv4(void)
@@ -389,6 +416,7 @@ void WifiBegin(uint8_t flag, uint8_t channel) {
   
   WiFi.disconnect(true);  // Delete SDK wifi config
   delay(200);
+  WifiMDNSAfterNetifDestroyed();
   WifiSetMode(WIFI_STA);  // Disable AP mode
 #ifdef USE_WIFI_RANGE_EXTENDER
   }
@@ -1708,6 +1736,7 @@ void WifiDisable(void) {
     XdrvXsnsCall(FUNC_NETWORK_DOWN);
     WifiShutdown();
     WifiSetMode(WIFI_OFF);
+    WifiMDNSAfterNetifDestroyed();
 #ifdef USE_WEBSERVER
     // Reopen the listening socket with a clean accept backlog.
     // This is needed when Ethernet is active so the webserver
@@ -1719,6 +1748,10 @@ void WifiDisable(void) {
       // so they can reopen their sockets on the Ethernet interface.
       XdrvXsnsCall(FUNC_NETWORK_UP);
     }
+    // wifi_down is set directly below (WifiSetState(0) would also raise the "Wifi disconnected" rule
+    // event), so stamp the start of the downtime here. Without it the next WifiSetState(1) adds
+    // UpTime() - <stale last_event> and Status 11 shows days of downtime (reported by Andreas 21.11.2026).
+    Wifi.last_event = UpTime();
   }
   TasmotaGlobal.global_state.wifi_down = 1;
 }
@@ -1946,7 +1979,7 @@ bool WifiHostByName(const char* aHostname, IPAddress& aResult) {
 #endif // USE_IPV6
 
   uint32_t dns_start = millis();
-  bool success = WiFiHelper::hostByName(aHostname, aResult, Settings->dns_timeout);
+  bool success = (WiFiHelper::hostByName(aHostname, aResult, Settings->dns_timeout) == 1);  // https://github.com/letscontrolit/ESPEasy/commit/050017b2b00e1512e46ccc9bc3e2d0568a8c15d7
   uint32_t dns_end = millis();
   if (success) {
     // Host name resolved

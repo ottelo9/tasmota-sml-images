@@ -193,6 +193,7 @@ namespace BearSSL {
 void WiFiClientSecure_light::_clear() {
   // TLS handshake may take more than the 5 second default timeout
   _timeout = 10000; // 10 seconds max, it should never go over 6 seconds
+  _loopTimeout = TLS_HANDSHAKE_TIMEOUT;
 
   _sc = nullptr;
   _ctx_present = false;
@@ -942,6 +943,13 @@ void TlsPeerCertInfo(const char **von, const char **bis, const char **fuer, cons
   if (host) { *host = tlspc_host; }
 }
 
+// 22.11.2026 (Steuerbox v242, SHIP TS Z. 1265-1269): DER of the first peer certificate of the LAST connect through the
+// unverified path (the first 1024 bytes, see tlspc_buf) - for the SubjectKeyIdentifier check. Read right after connect().
+const uint8_t *TlsPeerCertDer(size_t *len) {
+  if (len) { *len = tlspc_len; }
+  return tlspc_buf;
+}
+
 extern "C" {
 
   // see https://stackoverflow.com/questions/6357031/how-do-you-convert-a-byte-array-to-a-hexadecimal-string-in-c
@@ -1146,9 +1154,17 @@ extern "C" {
   static const uint16_t suites[] = {
     BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     BR_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+#ifdef USE_MQTT_TLS_SHA384
+    // AES-256 for servers that refuse AES-128; listed last so AES-128 stays our first choice
+    BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    BR_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+#endif // USE_MQTT_TLS_SHA384
   };
   static const uint16_t suites_RSA_ONLY[] = {
     BR_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+#ifdef USE_MQTT_TLS_SHA384
+    BR_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+#endif // USE_MQTT_TLS_SHA384
   };
 #if defined(USE_EEBUS_GUARD) || defined(USE_EEBUS_STEUVE) || defined(USE_EEBUS_HEMS)   // SHIP-TLS fuer alle EEBUS-Treiber (HEMS v001)
   // Cipher-Reihenfolge fuer SHIP: ECDSA zuerst. 0xC02F (RSA) ist kein SHIP-Cipher, bleibt aber am
@@ -1199,11 +1215,16 @@ extern "C" {
     // install hashes
     br_ssl_engine_set_hash(&cc->eng, br_sha256_ID, &br_sha256_vtable);
     br_ssl_engine_set_prf_sha256(&cc->eng, &br_tls12_sha256_prf);
+#ifdef USE_MQTT_TLS_SHA384
+    // handshake hash and PRF for the *_SHA384 suites above
+    br_ssl_engine_set_hash(&cc->eng, br_sha384_ID, &br_sha384_vtable);
+    br_ssl_engine_set_prf_sha384(&cc->eng, &br_tls12_sha384_prf);
+#endif // USE_MQTT_TLS_SHA384
 
     // AES CTR/GCM small version, not contstant time (we don't really care here as there is no TPM anyways)
     br_ssl_engine_set_gcm(&cc->eng, &br_sslrec_in_gcm_vtable, &br_sslrec_out_gcm_vtable);
     br_ssl_engine_set_aes_ctr(&cc->eng, &br_aes_small_ctr_vtable);
-    br_ssl_engine_set_ghash(&cc->eng, &br_ghash_ctmul32);
+    br_ssl_engine_set_ghash(&cc->eng, &br_ghash_tasmota);
 #if defined(USE_EEBUS_GUARD) || defined(USE_EEBUS_STEUVE) || defined(USE_EEBUS_HEMS)   // SHIP-TLS fuer alle EEBUS-Treiber (HEMS v001)
     // CBC-Engine registrieren: SHIP 9.1 fuehrt 0xC023 als Pflicht-Cipher, 0xC02B (GCM) nur als
     // Option. Rein additiv — GCM bleibt registriert, HTTPS/MQTT zu RSA-Servern unberuehrt.
@@ -1306,6 +1327,11 @@ bool WiFiClientSecure_light::_connectSSL(const char* hostName) {
 #if defined(ESP32) || (defined(ESP8266) && defined(USE_MQTT_TLS_ECDSA))
       if (!_rsa_only) {
         br_x509_minimal_set_ecdsa(x509_minimal, &br_ec_all_m15, &br_ecdsa_i15_vrfy_asn1);
+        // ECDSA P-384 CAs (e.g. LetsEncrypt YE1/E5..E9 and ISRG Root X2) sign with ecdsa-with-SHA384.
+        // Without SHA384 certificate validation fails with BR_ERR_X509_UNSUPPORTED (49)
+#ifdef USE_MQTT_TLS_SHA384
+        br_x509_minimal_set_hash(x509_minimal, br_sha384_ID, &br_sha384_vtable);
+#endif // USE_MQTT_TLS_SHA384
       }
 #endif
       br_ssl_engine_set_x509(_eng, &x509_minimal->vtable);

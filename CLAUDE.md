@@ -45,8 +45,8 @@ IDE. ESP8266 builds are `_tas` only.
 
    A wrong entry makes the next diff silently miss or repeat files.
 
-4. **Platform:** the one of official Tasmota 16.0.0 (`2026.09.50`), no own
-   `platformio_tasmota32.ini` any more. Anything older than IDF 5.5 breaks the
+4. **Platform:** the one of the Tasmota base (16.0.0.7: `2026.11.51`, esp8266
+   `2026.11.00`, PlatformIO Core >= 6.2.0), no own `platformio_tasmota32.ini`. Anything older than IDF 5.5 breaks the
    envs with Ethernet: `ETH_CMD_S_ALL_MULTICAST` in `xdrv_124_tinyc_vm.h`.
 5. **`[bt_off]`** (`custom_sdkconfig`, Bluetooth out of the SDK) in every env
    with a BT radio: ESP32, C3, C6, S3, SOLO1 (`_tas`/`_tc`), DFR1154 and
@@ -55,6 +55,9 @@ IDE. ESP8266 builds are `_tas` only.
    ESP-IDF itself - works since platform `2026.09.50` (the old
    `SCons.Tool.FortranCommon` error is gone). Measured 19.11.2026: C3 no heap
    gain (7 KB less flash), classic ESP32 about 4.5 KB more heap - not gemu's 36 KB.
+   The S3 envs use `[bt_off_s3]` = `[bt_off]` plus
+   `CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=3072` (gemu TinyC 1.6.81: with 1024 heavy
+   network/file traffic ends in "Stack canary watchpoint triggered (IDLE0)").
 
 ## CT002 registration page (ESP8266, Scripter)
 
@@ -74,12 +77,12 @@ not copy gemu's `src/` or the other `test/` files on an adoption.
 
 ## Backports from official Tasmota (not from gemu)
 
-- `tasmota/tasmota_xdrv_driver/xdrv_82_esp32_ethernet.ino`: the 16.0.0 file
-  (contains Tasmota PR #25051) plus our own fix: the WT32-ETH01 branch
+- `tasmota/tasmota_xdrv_driver/xdrv_82_esp32_ethernet.ino`: gemu's file plus our
+  own fix: the WT32-ETH01 branch
   writes `Settings->eth_type = 0` instead of `ETH_PHY_LAN8720` — since IDF 5.4
   `ETH_PHY_GENERIC` comes first, so `ETH_PHY_LAN8720` is 1 = TLK110/IP101 in
   Tasmota's index (no Ethernet, `EthType` back to 1 on every boot, images
-  issue #68). Upstream `development` still had it on 25.10.2026. Drop this
+  issue #68). Upstream `development` still had it on 28.11.2026. Drop this
   overlay only when the Tasmota base contains both fixes.
 
 ## Marsrelay (own driver, not from gemu)
@@ -94,13 +97,8 @@ PEMs (DER + RSA CRT components).
 
 ## Own patches in gemu's overlays
 
-- `xsns_53_sml.ino`, `sml_shift_in()`, CRC path (`=soC`): the decode loop ran only to
-  `teleendpos - 8 - sbsiz` and skipped every entry in the last `sbsiz` bytes (16.7.0 of an
-  Iskra MT691 missing, images issue #75, 27.11.2026). Ours scans up to the end sequence
-  and clamps the copy per entry (marked `ottelo:`). The same loop is in official Tasmota.
-  Reported to gemu; drop the patch when his file has the fix - re-check on every adoption.
-
-Before that none since `69c57e6b3` (21.10.2026, TinyC 1.6.74): gemu took over the Domoticz
+None. The last one (SML CRC path decoding entries near the telegram end, images issue
+#75) gemu took over as `5f354a228` (27.11.2026). Before that none since `69c57e6b3` (21.10.2026, TinyC 1.6.74): gemu took over the Domoticz
 values by unit (`xsns_53_sml.ino`, `b47f6fa1c`) and the OTA fix (a torn-down
 slot is not saved again before the restart, `tc_persist_save()` refuses without
 heap, `73763c524`; plus Andreas' `started` guard: a never-started program does
@@ -112,45 +110,46 @@ version (`// @version: YYYYMMDD_HHMM`, .tcb header TLV 3, `"version"` in
 index.json) and the 🔄 update button. tasmota-sml-script's build.html derives
 the version from `sml_vers`.
 
-## Tasmota 16.0.0 base
+## Tasmota base: 16.0.0.7 (arendst development at gemu's merge-base)
 
-The base is the official v16.0.0 release (a copy in `E:\Tasmota-16.0.0`, tag
-`v16.0.0` in the fork's `upstream` remote). gemu's fork sits on arendst
-`development` of 25.10.2026 (16.0.0.1, merge-base `63c38614e`), 37 commits
-after the release. For every overlay file: O = v16.0.0, U = that merge-base,
-G = gemu's HEAD.
+Since 30.11.2026 the base is NOT a release: it is arendst `development` at exactly the
+commit gemu merged last (`4b7991798`, 28.11.2026, version 16.0.0.7; copy in
+`E:\Tasmota-16.0.0.7`, made with `git -C <fork> archive 4b7991798`; in the VM
+`~/Tasmota-16.0.0.7`). Base and gemu's fork match, so every gemu overlay is a
+**plain copy** of gemu's file - no 3-way merges, upstream fixes come with the base
+(the 16.0.0 base needed backports of #25335 and GHSA-mqvf and lacked GHSA-cv25 and
+GHSA-v6w4). The old 16.0.0
+copy `E:\Tasmota-16.0.0` is obsolete.
 
-- O equal to U (most files): G as a plain copy.
-- O differs from U: 3-way merge, O plus gemu's own changes (G - U), via
-  `git merge-file`: `HttpClientLight.cpp/.h`, `tasmota_lv_conf.h`,
-  `support_wifi.ino`, `xdrv_01_9_webserver.ino`, `xdrv_54_lvgl.ino`. Two
-  conflicts were resolved for 16.0.0: `_tcpTimeout` stays `uint16_t` (the
-  `uint32_t` is a later upstream change), `start_lvgl()` stays `void`.
-- Dropped (16.0.0 already right, or gemu no longer changes them):
-  `xdrv_01_1_webserver_mail.ino`, `boards/esp32s2cdc.json`, `boards/esp32c6cdc.json`,
-  `partitions/esp32_partition_app3904k_fs11328k.csv` (no env used the last two),
-  `platformio_tasmota32.ini` (16.0.0 brings platform `2026.09.50`).
-- gemu's merge of 25.10.2026 kept his older code in `xdrv_01_9_webserver.ino`
-  in three places; ours has upstream's again: `HandleRoot` buttons
-  (`Utf8Truncate`, #24482), `HandleUploadDone` (type reset) and the
-  `HandleUploadLoop` checks (`HttpCheckPriviledgedAccess(false)`, `UPL_NONE`;
-  2c2a28cae, f4aa8ed67). Re-check these on every adoption of that file.
-- Ours on top of O: `tasmota.ino` (`image_name[64]`), the footer in
-  `xdrv_01_9_webserver.ino` (`HTTP_END` with build date), and
-  `xdrv_82_esp32_ethernet.ino` (WT32-ETH01 `Settings->eth_type = 0`; 16.0.0
-  still writes `ETH_PHY_LAN8720`).
+On the next adoption check `git -C <fork> merge-base HEAD upstream/development`:
+if gemu merged upstream again, the base moves to that commit too (new folder,
+copy over the overlays). Files deleted or renamed upstream between two bases stay
+behind when a new base is copied over an old folder (16.0.0 -> 16.0.0.7:
+`xdrv_127_debug.ino` -> `xdrv_159_debug.ino`, `sdkconfig.defaults`) - use a new folder.
 
+Ours on top of gemu's files (re-check on every adoption):
+- `xdrv_01_9_webserver.ino`: gemu still has older upstream code in two places;
+  ours has upstream's: `HandleRoot` buttons (`Utf8Truncate`, #24482) and
+  `HandleUploadDone` (`upload_file_type` copied and reset first, 2c2a28cae). Plus
+  our footer (`HTTP_END` with build date, `WSContentStop`). Built with
+  `ws_build2.mjs`-style hunk reverts: diff U -> G, revert only those hunks.
+- `xdrv_82_esp32_ethernet.ino`: WT32-ETH01 `Settings->eth_type = 0` (see Backports).
+- `tasmota.ino` (gemu does not change it): upstream file with `image_name[64]`.
+Not taken from gemu: `platformio_tasmota32.ini` (his Berry/LVGL lib_ignore and
+build tweaks; our envs have their own), `boards/esp32c6cdc.json` (no env uses it).
+
+- `sort_firmware.py` (post-script, last in `tasmota_ottelo_base` and `[ottelo_esp8266]`):
+  moves `<env>.bin` / `.factory.bin` / `.bin.gz` from `build_output/firmware/` into
+  `ESP32/` or `ESP8266/` below it. `make_tasmota_zips_extended.sh` looks there, in the
+  other one and in the folder itself (`find_fw`), and zips with `-j` (no folders in the ZIP).
 - `safeboot_alias.py` (pre-script in `tasmota_ottelo_base`): `post_esp32.py`
   wants `<variants_dir>/<env name>-safeboot.bin` for the `.factory.bin` and
   since 16.0.0 refuses the failed download of that name; what it merges at
   0x10000 is the board's `flash_extra_images` file (`tasmota32c6-safeboot.bin`).
   The script downloads that **official** file once (variants dir =
-  `<project>/variants/tasmota` in 16.0.0) and copies it under the env name.
+  `<project>/variants/tasmota`) and copies it under the env name.
   No own safeboot builds (they would overwrite it): the overlays are of no
   use there, and with them the C6 safeboot did not fit its 832 KB.
-
-Checked: the overlay files use nothing that upstream added after 16.0.0
-(`support_heap_map.ino` etc.). Not checked by a build yet.
 
 ## ESP32-P4 Rev.3 (`tasmota32p4r3_ottelo_*`)
 
