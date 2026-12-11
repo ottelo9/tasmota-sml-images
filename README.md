@@ -24,11 +24,9 @@ Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottel
   - [Kompilieren](#kompilieren)
   - [Compile-Zeit reduzieren mit ccache (optional, aber sehr empfohlen)](#compile-zeit-reduzieren-mit-ccache-optional-aber-sehr-empfohlen)
   - [Release-ZIPs erstellen mit `make_tasmota_zips_extended.sh`](#release-zips-erstellen-mit-make_tasmota_zips_extendedsh)
-  - [FAQ](#faq)
-  - [Infos](#infos)
-  - [Testtools](#testtools)
-  - [Debugging](#debugging)
-    - [Log mitschreiben, wenn die Weboberfläche nicht erreichbar ist](#log-mitschreiben-wenn-die-weboberfläche-nicht-erreichbar-ist)
+- [Testtools](#testtools)
+- [Debugging](#debugging)
+  - [Log mitschreiben, wenn die Weboberfläche nicht erreichbar ist](#log-mitschreiben-wenn-die-weboberfläche-nicht-erreichbar-ist)
 - [Welche Images welchen Funktionsumfang bieten, könnt ihr anhand dieser Features/Treiber erkennen](#welche-images-welchen-funktionsumfang-bieten-könnt-ihr-anhand-dieser-featurestreiber-erkennen)
 - [Safeboot aktualisieren (wird i.d.R. nicht benötigt)](#safeboot-aktualisieren-wird-idr-nicht-benötigt)
 - [Lizenz](#lizenz)
@@ -347,37 +345,6 @@ Nach dem Bauen aller Envs liegen die Firmware-Dateien (`*.bin`, `*.factory.bin`,
    - `tasmota32s3_dfr1154.zip` — das Kamera-Image (DFR1154)
 
 **Verhalten bei fehlenden Builds:** Wenn eine erwartete Datei fehlt (z.B. C6 oder P4 nicht gebaut), meldet das Script `FEHLER: Datei fehlt: …` und überspringt nur dieses eine ZIP — die anderen werden weiterhin erstellt.
-
-### FAQ
-- Beim Übertragen eines Images (z.B. tasmota1m_shelly_ottelo) für ESP8266 via OTA (Use file upload) bekomme ich folgenden Fehler:
-`Upload Failed. Not enough space.`
-Das liegt daran, dass der ESP zu wenig Speicher hat. Verwende zuerst das tasmota-minimal.bin Image, danach kannst du dann das normale Image übertragen.
-
-
-### Infos
-Mehr Infos bzgl. ESP32 Versionen:  
-https://tasmota.github.io/docs/ESP32/#esp32_1
-
-Für weitere ESPs siehe:  
-https://github.com/arendst/Tasmota/blob/development/platformio_override_sample.ini bei default_envs
-
-Features/Treiber (de)aktivieren:  
-https://tasmota.github.io/docs/Compile-your-build/#enabling-a-feature-in-tasmota
-
-Hier ist eine Übersicht aller Features/Treiber:  
-https://github.com/arendst/Tasmota/blob/development/tasmota/my_user_config.h
-
-Wenn beim Kompilieren eine Standard Tasmota Variante verwendet wird (z.B. `-e tasmota32c3`), dann werden Features/Treiber für diese Konfiguration 
-(siehe https://github.com/arendst/Tasmota/blob/development/platformio_tasmota_env32.ini z.B. [env:tasmota32c3]) verwendet und die deaktivierten Features, 
-die ihr in der `user_config_override.h` eingetragen habt, überschrieben und somit doch verwendet! 
-Wenn Features/Treiber (de)aktivieren werden sollen, dann eine eigene Variante in `platformio_tasmota_cenv.ini` erstellen und `-DFIRMWARE_TASMOTA32` entfernen, 
-da wie bereits oben erwähnt, ESP32 Standard Features wie Berry usw verwendet werden (siehe `FIRMWARE_TASMOTA32` in `tasmota_configuration_ESP32.h`). 
-Siehe auch https://tasmota.github.io/docs/Compile-your-build/#customize-your-build  
-
-Noch eine Info:  
-Die Platform (ESP32-Framework) kommt aus dem offiziellen Tasmota (`platformio_tasmota32.ini`), dort muss nichts angepasst werden.  
-
-[Offizielle Tasmota Github Seite](https://github.com/arendst/Tasmota)  
 
 ### Testtools:
 <b>UDP/HTTP/PING Tester</b>  
