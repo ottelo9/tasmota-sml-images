@@ -457,7 +457,11 @@ static bool TcSppInit(void) {
          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
   esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+#ifdef CONFIG_IDF_TARGET_ESP32S31
+  AddLog(LOG_LEVEL_INFO, PSTR("SPP: cfg mode=%d"), (int)cfg.btdm.bluetooth_mode);   // IDF 6.1: the mode sits in the btdm sub-struct
+#else
   AddLog(LOG_LEVEL_INFO, PSTR("SPP: cfg mode=%d"), (int)cfg.mode);
+#endif
 
   r = esp_bt_controller_init(&cfg);
   AddLog(LOG_LEVEL_INFO, PSTR("SPP: 1 controller_init  -> 0x%x %s (status now %d)"),
@@ -517,7 +521,13 @@ static bool TcSppInit(void) {
 
   // Full BR/EDR transmit power. The ESP32's PCB antenna is no match for a laptop's, and
   // the same antenna is shared with WiFi; on a link at the edge of range this is free.
+#ifdef CONFIG_IDF_TARGET_ESP32S31
+  // IDF 6.1 (S31): the level enums are gone and the setter exists only with CONFIG_BT_CTRL_BR_EDR_DYNAMIC_TX_PWR_EN,
+  // so the controller default stays; the range getter is declared always, but it too needs that option, hence just log it.
+  r = ESP_OK;
+#else
   r = esp_bredr_tx_power_set(ESP_PWR_LVL_N0, ESP_PWR_LVL_P9);
+#endif
   AddLog(LOG_LEVEL_INFO, PSTR("SPP: 10 tx_power        -> 0x%x (max +9 dBm)"), r);
 
   // The SPP callback flips the state to READY; give it up to a second.

@@ -2817,7 +2817,10 @@ static const char *TinyCMoveSlot(uint8_t slot_num, bool to_flash) {
   char mname[16];
   if (!TinyCModuleName(path, mname)) return "bad file name";
   if (!plugins.ready) return "no plugin partition";
-  const bool was_running = s && s->running;
+  // A slot whose main() has returned is idle and event driven (callbacks, web handlers, commands): s->running is false for it, but it
+  // is just as alive. `started` is true from TinyCStartVM() until TinyCStopVM(), i.e. exactly "was started and not stopped".
+  // With s->running alone such a program came back loaded but dead after the move (Hans, ESP32-C3, 25.11.2026).
+  const bool was_running = s && (s->running || s->started);
 
   if (to_flash) {
     if (s && s->program_in_flash) return "already in plugin flash";
@@ -2966,6 +2969,38 @@ static bool tc_tcb_meta(FS *fs, const char *path,
   }
   return ok;
 }
+
+#if defined(TC_XTCB)
+// The same TLV records as tc_tcb_meta(), read from a program that lies in memory: the plugin flash copy of a slot. After TinyCToFlash
+// the .tcb file is gone from the file system, and the slot row and the repository's update check need the name and version anyway.
+static bool tc_tcb_meta_mem(const uint8_t *bin, uint32_t size, char *name, size_t nsz, char *ver, size_t vsz) {
+  if (name && nsz) name[0] = 0;
+  if (ver && vsz) ver[0] = 0;
+  if (!bin || size < 40) return false;
+  uint32_t magic = ((uint32_t)TC_READ_BYTE(&bin[0]) << 24) | ((uint32_t)TC_READ_BYTE(&bin[1]) << 16) |
+                   ((uint32_t)TC_READ_BYTE(&bin[2]) << 8) | TC_READ_BYTE(&bin[3]);
+  uint16_t version = (TC_READ_BYTE(&bin[4]) << 8) | TC_READ_BYTE(&bin[5]);
+  uint16_t hsize   = (TC_READ_BYTE(&bin[20]) << 8) | TC_READ_BYTE(&bin[21]);
+  if (magic != TC_MAGIC || version < 6 || hsize <= 40 || hsize > 40 + 512 || hsize > size) return false;
+  bool ok = false;
+  uint16_t mlen = hsize - 40, i = 0;
+  while (i + 2 <= mlen) {
+    uint8_t tag = TC_READ_BYTE(&bin[40 + i]), len = TC_READ_BYTE(&bin[40 + i + 1]);
+    if (i + 2 + len > mlen) break;                 // truncated record: stop, don't guess
+    char *dst = nullptr; size_t dsz = 0;
+    if      (tag == 1) { dst = name; dsz = nsz; }
+    else if (tag == 3) { dst = ver;  dsz = vsz; }
+    if (dst && dsz) {
+      size_t n = (len < dsz - 1) ? len : dsz - 1;
+      for (size_t k = 0; k < n; k++) { dst[k] = (char)TC_READ_BYTE(&bin[40 + i + 2 + k]); }
+      dst[n] = 0;
+      ok = true;
+    }
+    i += 2 + len;
+  }
+  return ok;
+}
+#endif
 
 // A new VERSION of a script usually comes under a new file name (the IDE names a locally loaded file "slot<N>-<name>", so
 // slot0-steuve_v005.tcb -> slot0-steuve_v006.tcb) and with it a new, EMPTY .pvs: every saved setting seems to be gone, and the
@@ -3257,6 +3292,12 @@ static void HandleTinyCPage(void) {
         if (!tc_tcb_meta(ufsp, fname, mname, sizeof(mname), nullptr, 0, mver, sizeof(mver)) && ffsp && ffsp != ufsp) {
           tc_tcb_meta(ffsp, fname, mname, sizeof(mname), nullptr, 0, mver, sizeof(mver));
         }
+#if defined(TC_XTCB)
+        // a program moved to the plugin flash has no file any more: read name and version from the flash copy
+        if (!mname[0] && !mver[0] && s && s->program_in_flash && s->program) {
+          tc_tcb_meta_mem(s->program, s->program_size, mname, sizeof(mname), mver, sizeof(mver));
+        }
+#endif
       }
 #endif
       tc_version_display(mver, vshow, sizeof(vshow));
@@ -3267,13 +3308,31 @@ static void HandleTinyCPage(void) {
         "<span class='tc-info' title='%s'><b>%d</b> %s"),
         fbase, HtmlEscape(String(mver)).c_str(), si, sc, state, fname, si,
         mname[0] ? HtmlEscape(String(mname)).c_str() : fname);
-      if (mver[0]) { WSContentSend_P(PSTR(" <small style='opacity:.7'>%s</small>"), HtmlEscape(String(vshow)).c_str()); }
-      WSContentSend_P(PSTR(" (%dkB, RAM %dkB)"), s ? (int)((s->program_size + 512) / 1024) : 0, (int)((tc_slot_ram(si) + 512) / 1024));   // program size, then the RAM the slot holds
-
       if (s && s->vm.error != 0) {
         WSContentSend_P(PSTR(" <span class='tc-err'>%s</span>"), tc_error_str(s->vm.error));
       }
-      WSContentSend_P(PSTR("</span>"));
+      // Second line, small and grey (idea and patch: Hans, 11.12.2026): version, program size, RAM and
+      // where the program lives. "25.11.26 21:44 · ⚡ 41 kB / RAM 47 kB": the symbol (⚡ plugin flash,
+      // 💾 file system) is a link that moves the program, after a confirm(); it replaces the sixth
+      // button, so the button row stays narrow on a phone.
+      WSContentSend_P(PSTR("<br><small style='opacity:.7'>"));
+      if (mver[0]) { WSContentSend_P(PSTR("%s &middot; "), HtmlEscape(String(vshow)).c_str()); }
+#if defined(TC_XTCB) && defined(USE_UFILESYS)
+      if (s && s->loaded) {
+        bool in_flash = s->program_in_flash;
+        if (plugins.ready) {
+          WSContentSend_P(PSTR("<a href='/tc?slot=%d&cmd=%s' style='text-decoration:none' title='%s' onclick=\"return confirm('%s')\">%s</a> "), si,
+            in_flash ? "tofs" : "toflash",
+            in_flash ? "Runs from the plugin flash" : "Runs from the file system",
+            in_flash ? "Move the program back to the file system?" : "Move the program into the plugin flash? It then runs from there and needs less RAM.",
+            in_flash ? "&#x26A1;" : "&#x1F4BE;");
+        } else {
+          WSContentSend_P(PSTR("<span title='Runs from the file system (no plugin partition)'>&#x1F4BE;</span> "));
+        }
+      }
+#endif
+      WSContentSend_P(PSTR("%d kB / RAM %d kB"), s ? (int)((s->program_size + 512) / 1024) : 0, (int)((tc_slot_ram(si) + 512) / 1024));
+      WSContentSend_P(PSTR("</small></span>"));
 
       // Inline buttons: grey out Run when active, Stop when not active
       WSContentSend_P(PSTR(
@@ -3284,20 +3343,10 @@ static void HandleTinyCPage(void) {
         "<button name='cmd' value='reset' class='button' title='Reset the VM (keeps the program loaded)'>&#x21BB;</button>"
         "<button name='cmd' value='unload' class='button' title='Eject: give the bytecode and the VM RAM back and forget the filename - the slot is empty afterwards'>&#x23CF;</button>"
         "<button name='cmd' value='autoexec' class='button' style='background:%s' title='Auto-execute on boot'>A</button>"
-        "%s"
         "</form></div>"), si,
         active ? "#555" : "#47c266",    // Run: grey when active, green when idle
         active ? "#d43535" : "#555",     // Stop: red when active, grey when idle
-        Tinyc->slot_config[si].autoexec ? "#47c266" : "var(--c_btn)",
-#if defined(TC_XTCB) && defined(USE_UFILESYS)
-        !plugins.ready ? "" :
-        (s && s->program_in_flash)
-          ? "<button name='cmd' value='tofs' class='button' title='Move the program from the plugin flash back to the file system'>&#x1F4BE;</button>"
-          : "<button name='cmd' value='toflash' class='button' title='Move the program into the plugin flash (runs from flash, saves RAM)'>&#x26A1;</button>"
-#else
-        ""
-#endif
-        );
+        Tinyc->slot_config[si].autoexec ? "#47c266" : "var(--c_btn)");   // the move button became the symbol in the second line
 
       // Output log (compact)
       if (s && s->output_len > 0) {

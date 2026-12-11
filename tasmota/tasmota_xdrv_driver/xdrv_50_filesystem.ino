@@ -1565,8 +1565,10 @@ const char UFS_FORM_FILE_UPG[] PROGMEM =
   "<br><button type='submit' onclick='return tcuf(this)'>" D_UPLOAD "</button></form>"
   "<script>function tcuf(b){var fo=b.form,f=fo['ufsu'].files[0];if(!f)return false;"
   "eb('f1').style.display='none';eb('but6').style.display='none';eb('f2').style.display='block';"
-  "if(f.size>%d){var d=(location.search.match(/dir=(\\d+)/)||[])[1]||'1';"
-  "var p=(d=='2'?'/ffs/':'/')+f.name;"
+  "if(f.size>%d){var d=(location.search.match(/dir=(\\d+)/)||[])[1]||'%d';"
+  // 10.12.2026: the prefix follows the view: 2 flash, 3 USB, 4 USB2, else the active file system. Before, only flash had one, so a
+  // big upload made in the USB view was written to the SD card / flash instead of the stick. The page's own dir is the default.
+  "var p=(d=='2'?'/ffs/':(d=='3'?'/usb/':(d=='4'?'/usb2/':'/')))+f.name;"
   "eb('f2').innerHTML='uploading '+(f.size>>10)+' kB via :83 ...';"
   // 16.11.2026 (Andreas): with a web password set, port 83 wants the upload token (TinyC /tc_api?cmd=ultok, needs the login)
   "fetch('/tc_api?cmd=ultok').then(r=>r.json()).catch(()=>({})).then(j=>"
@@ -1717,6 +1719,8 @@ void UfsDirectory(void) {
   if (ufs_dir == 4 && !usb2fsp) { ufs_dir = 2; }
 #endif  // USE_USB_HOST_MSC
 
+  if ((ufs_dir == 1 || ufs_dir == 2) && (ufsp == ffsp)) { ufs_dir = 0; }   // one file system only: "SD" and "Flash" are the same thing
+
   if (ufs_dir == 1) {
     dfsp = ufsp;
 #ifdef USE_USB_HOST_MSC
@@ -1769,7 +1773,9 @@ void UfsDirectory(void) {
   dtostrfd((float)UfsInfo(1, UfsDirInfoType()) / 1000, 3, fs);
   WSContentSend_PD(UFS_FORM_FILE_UPGc, WebColor(COL_TEXT), ts, fs);
 
-  if (ufs_dir && (ufs_dir != 3) && (ufs_dir != 4)) {
+  // The SD/Flash switch needs two different file systems. Without an SD card ufsp IS ffsp: both links led to the same flash
+  // listing, and the view named "SDCard" showed flash files (S31 board without a card, 10.12.2026).
+  if (ufs_dir && (ufs_dir != 3) && (ufs_dir != 4) && ufsp && ffsp && (ufsp != ffsp)) {
     WSContentSend_P(UFS_FORM_FILE_UPGc1, (ufs_dir == 1)?2:1, (ufs_dir == 1)?PSTR("SDCard"):PSTR("FlashFS"));
   }
 #ifdef USE_USB_HOST_MSC
@@ -1796,7 +1802,7 @@ void UfsDirectory(void) {
   // when free heap is tight (< 96 KB) so a heap-crowded device is protected too.
   uint32_t tc_redir = TC_UFSU_REDIR_BASE;
   if (ESP.getFreeHeap() < 96 * 1024 && tc_redir > 65536) { tc_redir = 65536; }
-  WSContentSend_P(UFS_FORM_FILE_UPG, (unsigned)tc_redir);
+  WSContentSend_P(UFS_FORM_FILE_UPG, (unsigned)tc_redir, (int)ufs_dir);
 #else
   WSContentSend_P(UFS_FORM_FILE_UPG);
 #endif

@@ -155,7 +155,7 @@ Dafür braucht der ESP eine Plugin-Partition (`custom`), die man aber selbst anl
 2. In der Konsole: `chkpt a2` (nicht `TinyCChkpt`, das kennt nur `p`)
    Legt eine Plugin-Partition mit 128 KB an (`a1` = 64 KB, `a2` = 128 KB, … höchstens `a8` = 512 KB) und nimmt den Platz vom Dateisystem. 128 KB ist empfehlenswert. Das Gerät startet danach von selbst neu, die Tasmota-Einstellungen bleiben erhalten.
 3. Die gesicherten Dateien wieder hochladen (Manage File System) und das Gerät einmal neu starten (`Restart 1`), damit die Programme wieder starten.
-4. Programm in den Flash verschieben: unter Tools > TinyC Console in der Slot-Zeile den Flash-Knopf drücken, oder in der Konsole `TinyCToFlash 0` (Slot 0). ⚠️ Danach einmal neu starten (`Restart 1`): Direkt nach dem Verschieben bricht das Programm bei mir noch mit „Frame locals NULL“ ab, nach dem Neustart läuft es aus dem Flash. Die Einstellungen und Daten bleiben erhalten.
+4. Programm in den Flash verschieben: unter Tools > TinyC Console in der Slot-Zeile den Flash-Knopf drücken, oder in der Konsole `TinyCToFlash 0` (Slot 0). Das Programm startet danach neu, die Einstellungen und Daten bleiben erhalten.
    Zurück ins Dateisystem: `TinyCToFs 0`.
 
 Wer neue Programme gleich in den Flash laden will: `TinyCFlash 1` (Standard ist 0 = Dateisystem). Passt ein Programm nicht mehr in den Flash, landet es automatisch wieder im Dateisystem. Wie viel RAM ein Slot belegt, steht in der TinyC Console in der Slot-Liste.

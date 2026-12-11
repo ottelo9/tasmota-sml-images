@@ -22531,7 +22531,11 @@ static void tc_vm_task(void *param) {
   }
 
   TC_HEAPLOG("task.mainend");
-  slot->main_done = true;   // Phase 1 (main) finished — unblocks the serial autoexec loader
+  // main_done is set at the END of this clean-up, not here: until then tc_slot_dispatchable() refuses the slot. main() has
+  // returned, so vm->halted is already true, and a callback taking the mutex now (EverySecond, a web handler) would run on
+  // frames[0] while tc_free_all_frames() below frees it from under it -> "NULL locals @ ... fp=0 fc=0" in the callback
+  // (crash.log ctx=EverySecond; seen after every TinyCToFlash / TinyCToFs restart, Hans 25.11.2026, and on every normal start
+  // with a small chance).
 
   // Phase-1 persist restore: main() has now allocated the program's heap arrays, so
   // re-apply the heap-persist entries (idx 0x8000|handle) from the .pvs — the pre-main
@@ -22546,6 +22550,7 @@ static void tc_vm_task(void *param) {
   tc_free_all_frames(vm);
   tc_close_vm_files(vm);   // only THIS vm's handles -- leave other slots' open files alone
   tc_output_flush();
+  slot->main_done = true;   // Phase 1 (main) and its clean-up finished: callbacks may enter; unblocks the serial autoexec loader
 
   if (vm->halted && vm->error == TC_OK) {
     AddLog(LOG_LEVEL_INFO, PSTR("TCC: Halted after %u instr, %d callbacks"),
@@ -22735,7 +22740,11 @@ static inline void tc_web_pass_end(void)   { tc_web_pass_deadline = 0; }
 // the wrong predicate is indistinguishable from not waiting at all.
 static inline bool tc_slot_dispatchable(const TcSlot *s) {
   return s->vm.halted && s->vm.error == TC_OK
-      && s->vm.frame_count <= 1 && !s->vm.worker_borrowed;
+      && s->vm.frame_count <= 1 && !s->vm.worker_borrowed
+#ifdef ESP32
+      && (s->main_done || !s->task_running)   // a VM task that has not finished main() AND its clean-up still owns the frames
+#endif
+      ;
 }
 
 // Is this slot worth rendering into the page right now?

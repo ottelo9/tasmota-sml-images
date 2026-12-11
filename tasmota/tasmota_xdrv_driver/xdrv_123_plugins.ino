@@ -5720,10 +5720,15 @@ void Module_upload() {
           WSContentSend_P(PSTR("<label for=\"p%d_%d\">%s:</label> <select  id=\"p%d_%d\" style='width: 60px;' onchange='seva(value,\"%s\")'>"),cnt,xcnt,name,cnt,xcnt,vn);
           if (!selector) {
             // pulldown
+            // "No pin" is the entry whose value is nitems(gpio_pin) (shown as -1): the number of GPIOs of THIS chip (S3 49, P4 55,
+            // S31 62), and a plugin tests pin >= GetPins(). A plugin built once for several chips can only ship one fixed default
+            // (255 in I2SAUDIO), which matched no entry: the browser then showed the FIRST option, GPIO 0, a real pin.
+            // So any stored value at or above the pin count selects the "-1" entry.
+            uint32_t curpin = val32 & 0xff;
             for (int8_t pins = 0; pins <= nitems(TasmotaGlobal.gpio_pin); pins++) {
               char sel[10];
               sel[0] = 0;
-              if ((val32 & 0xff) == pins) {
+              if (curpin == (uint32_t)pins || (pins == nitems(TasmotaGlobal.gpio_pin) && curpin > (uint32_t)pins)) {
                 strcpy_P(sel, PSTR("selected"));
               }
 
