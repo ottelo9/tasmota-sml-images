@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Download statistics - tasmota-sml-images</title>
+<style>
+:root{--bg:#f7f7f8;--fg:#1c1c1e;--mut:#5b5b60;--card:#fff;--line:#dcdce0;--accent:#0a6ebd;--warn:#a3350f;--code:#f0f0f2;--c1:#0a6ebd;--c2:#2e9e5b;--c3:#c27c0e;--c4:#8a5cc2}
+@media (prefers-color-scheme:dark){
+:root{--bg:#17171a;--fg:#e9e9ec;--mut:#a1a1a8;--card:#1f1f23;--line:#33333a;--accent:#5ab0f0;--warn:#f08a62;--code:#26262b;--c1:#5ab0f0;--c2:#5cc98a;--c3:#e6a640;--c4:#b38ce6}
+}
+*{box-sizing:border-box}
+body{margin:0;padding:0 16px 64px;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:860px;margin:0 auto}
+header{padding:26px 0 14px;border-bottom:1px solid var(--line);margin-bottom:18px}
+h1{margin:0 0 4px;font-size:22px;line-height:1.25}
+.sub{color:var(--mut);font-size:14px;margin:0}
+.switch{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.switch button{font:inherit;font-size:13px;padding:5px 14px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:999px;cursor:pointer}
+.switch button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.switch label{font-size:13px;color:var(--mut);margin-left:8px}
+nav{margin:0 0 22px;font-size:14px}
+nav a{color:var(--accent);text-decoration:none;margin-right:14px;white-space:nowrap;display:inline-block}
+section{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px 18px;margin:0 0 14px;scroll-margin-top:16px}
+h2{margin:0 0 10px;font-size:17px}
+p{margin:8px 0}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:5px 8px;text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+th{background:var(--code);font-weight:600}
+tr.sum td{font-weight:600;background:var(--code)}
+td.bar{width:40%;min-width:140px;text-align:left}
+.b{display:flex;height:12px;border-radius:3px;overflow:hidden;background:var(--code)}
+.b span{display:block;height:100%}
+.k1{background:var(--c1)}.k2{background:var(--c2)}.k3{background:var(--c3)}.k4{background:var(--c4)}
+.legend{font-size:13px;color:var(--mut)}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 12px;vertical-align:baseline}
+.legend i:first-child{margin-left:0}
+.big{display:flex;gap:28px;flex-wrap:wrap}
+.big div{font-size:13px;color:var(--mut)}
+.big b{display:block;font-size:24px;color:var(--fg)}
+details{border-top:1px solid var(--line);padding:6px 0}
+details:first-of-type{border-top:0}
+summary{cursor:pointer}
+summary .n{float:right;color:var(--mut)}
+.err{color:var(--warn)}
+.mut{color:var(--mut);font-size:13px}
+footer{color:var(--mut);font-size:13px;text-align:center;margin-top:26px}
+footer a{color:var(--accent)}
+body.lang-en .de{display:none}
+body.lang-de .en{display:none}
+</style>
+</head>
+<body class="lang-en">
+<div class="wrap">
+
+<header>
+  <h1><span class="en">Download statistics</span><span class="de">Download-Statistik</span></h1>
+  <p class="sub"><span class="en">Downloads of the <a href="https://github.com/ottelo9/tasmota-sml-images/releases">tasmota-sml-images</a> releases, by chip and by Tasmota version</span><span class="de">Downloads der Releases von <a href="https://github.com/ottelo9/tasmota-sml-images/releases">tasmota-sml-images</a>, nach Chip und nach Tasmota-Version</span></p>
+  <div class="switch">
+    <button data-set="en">English</button>
+    <button data-set="de">Deutsch</button>
+    <label><input type="checkbox" id="pre"> <span class="en">include pre-releases</span><span class="de">mit Vorabversionen</span></label>
+  </div>
+</header>
+
+<nav>
+  <a href="#total"><span class="en">Total</span><span class="de">Gesamt</span></a>
+  <a href="#chip"><span class="en">By chip</span><span class="de">Nach Chip</span></a>
+  <a href="#version"><span class="en">By Tasmota version</span><span class="de">Nach Tasmota-Version</span></a>
+  <a href="#releases">Releases</a>
+</nav>
+
+<div id="msg" class="mut"><span class="en">Loading from GitHub ...</span><span class="de">Lade von GitHub ...</span></div>
+
+<section id="total" hidden>
+<h2><span class="en">Total</span><span class="de">Gesamt</span></h2>
+<div class="big" id="bigs"></div>
+</section>
+
+<section id="chip" hidden>
+<h2><span class="en">By chip</span><span class="de">Nach Chip</span></h2>
+<p class="legend"><i class="k1"></i>TinyC (_tc) <i class="k2"></i>Scripter (_tas) <i class="k3"></i><span class="en">older images (before the split into _tas/_tc)</span><span class="de">ältere Images (vor der Trennung in _tas/_tc)</span> <i class="k4"></i><span class="en">other (Berry, camera)</span><span class="de">andere (Berry, Kamera)</span></p>
+<table id="t_chip"></table>
+</section>
+
+<section id="version" hidden>
+<h2><span class="en">By Tasmota version</span><span class="de">Nach Tasmota-Version</span></h2>
+<p class="mut"><span class="en">All releases of one Tasmota version added up. Newer releases simply had less time to collect downloads.</span><span class="de">Alle Releases einer Tasmota-Version zusammengezählt. Neuere Releases hatten einfach weniger Zeit, Downloads zu sammeln.</span></p>
+<table id="t_ver"></table>
+</section>
+
+<section id="releases" hidden>
+<h2>Releases</h2>
+<div id="rel"></div>
+</section>
+
+<footer>
+<span class="en">Numbers come live from the GitHub API (without login 60 requests per hour) &middot; by <a href="https://ottelo.jimdofree.com/">ottelo</a></span>
+<span class="de">Die Zahlen kommen live über die GitHub-API (ohne Anmeldung 60 Abfragen pro Stunde) &middot; von <a href="https://ottelo.jimdofree.com/">ottelo</a></span>
+</footer>
+
+</div>
+<script>
+(function(){
+  // ---- language switch, shared with the other help pages ----
+  function setLang(l){
+    document.body.className = 'lang-' + l;
+    document.documentElement.lang = l;
+    var b = document.querySelectorAll('.switch button');
+    for (var i = 0; i < b.length; i++) b[i].classList.toggle('on', b[i].getAttribute('data-set') === l);
+    try { localStorage.setItem('ct002lang', l); } catch (e) {}
+  }
+  var q = location.search.match(/[?&]lang=(de|en)/), s = null;
+  try { s = localStorage.getItem('ct002lang'); } catch (e) {}
+  setLang(q ? q[1] : (s || ((navigator.language || '').slice(0, 2) === 'de' ? 'de' : 'en')));
+  var sb = document.querySelectorAll('.switch button');
+  for (var i = 0; i < sb.length; i++) sb[i].addEventListener('click', function(){ setLang(this.getAttribute('data-set')); });
+
+  var REPO = 'ottelo9/tasmota-sml-images';
+  var CHIPS = ['ESP8266', 'ESP32', 'ESP32-C3', 'ESP32-C6', 'ESP32-S2', 'ESP32-S3', 'ESP32-SOLO1', 'ESP32-P4', 'ESP32-P4 Rev.3'];
+  var KINDS = ['tc', 'tas', 'old', 'other'];   // colours k1..k4
+
+  // Asset name -> chip and kind. Names changed over the years (tasmota32c3_ottelo_250422.zip,
+  // tasmota32c3_ottelo.zip, tasmota32c3_ottelo_tas.zip, tasmota8266_bundle_ottelo.zip, ...).
+  function classify(name){
+    var n = name.toLowerCase().replace(/\.(zip|bin\.gz|bin|gz)$/, '');
+    if (n.indexOf('tasmota32') !== 0) return { chip: 'ESP8266', kind: 'tas' };   // 1m, 4m, 8266 bundle, minimal, energy ...
+    var m = n.match(/^tasmota32(p4r3|p4|c3|c6|s2|s3|solo1|berry)?/), c = m[1] || '';
+    var chip = { '': 'ESP32', berry: 'ESP32', c3: 'ESP32-C3', c6: 'ESP32-C6', s2: 'ESP32-S2', s3: 'ESP32-S3',
+                 solo1: 'ESP32-SOLO1', p4: 'ESP32-P4', p4r3: 'ESP32-P4 Rev.3' }[c];
+    var kind = c === 'berry' || /dfr1154/.test(n) ? 'other' : /_tc(_|$)/.test(n) ? 'tc' : /_tas(_|$)/.test(n) ? 'tas' : 'old';
+    return { chip: chip, kind: kind };
+  }
+  function version(tag){ var m = tag.match(/^V?(\d+\.\d+\.\d+(?:\.\d+)?)/i); return m ? m[1] : tag; }
+  function vcmp(a, b){ var x = a.split('.'), y = b.split('.'); for (var i = 0; i < 4; i++) { var d = (+y[i] || 0) - (+x[i] || 0); if (d) return d; } return 0; }
+  function fmt(n){ return n.toLocaleString(document.documentElement.lang === 'de' ? 'de-DE' : 'en-US'); }
+  function el(id){ return document.getElementById(id); }
+  function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return '&#' + c.charCodeAt(0) + ';'; }); }
+
+  var releases = [];
+
+  function render(){
+    var withPre = el('pre').checked;
+    var rels = releases.filter(function(r){ return withPre || !(r.prerelease || /_pre$/i.test(r.tag_name)); });
+    var byChip = {}, byVer = {}, total = 0, files = 0;
+    CHIPS.forEach(function(c){ byChip[c] = { tc: 0, tas: 0, old: 0, other: 0 }; });
+    rels.forEach(function(r){
+      var v = version(r.tag_name);
+      if (!byVer[v]) { byVer[v] = {}; CHIPS.forEach(function(c){ byVer[v][c] = 0; }); }
+      r._sum = 0;
+      r.assets.forEach(function(a){
+        var k = classify(a.name), n = a.download_count;
+        byChip[k.chip][k.kind] += n; byVer[v][k.chip] += n; r._sum += n; total += n; files++;
+      });
+    });
+
+    // total
+    var top = CHIPS.slice().sort(function(a, b){ return sumOf(byChip[b]) - sumOf(byChip[a]); })[0];
+    el('bigs').innerHTML =
+      '<div><b>' + fmt(total) + '</b><span class="en">downloads</span><span class="de">Downloads</span></div>' +
+      '<div><b>' + rels.length + '</b>Releases</div>' +
+      '<div><b>' + esc(top) + '</b><span class="en">most downloaded chip</span><span class="de">meistgeladener Chip</span></div>' +
+      (rels[0] ? '<div><b>' + esc(version(rels[0].tag_name)) + '</b><span class="en">latest release</span><span class="de">neuestes Release</span> ' + esc((rels[0].published_at || '').slice(0, 10)) + '</div>' : '');
+
+    // by chip
+    var max = Math.max.apply(null, CHIPS.map(function(c){ return sumOf(byChip[c]); }).concat([1]));
+    var h = '<tr><th>Chip</th><th>TinyC</th><th>Scripter</th><th><span class="en">older</span><span class="de">älter</span></th><th><span class="en">other</span><span class="de">andere</span></th><th><span class="en">total</span><span class="de">gesamt</span></th><th>%</th><th></th></tr>';
+    CHIPS.slice().sort(function(a, b){ return sumOf(byChip[b]) - sumOf(byChip[a]); }).forEach(function(c){
+      var o = byChip[c], t = sumOf(o);
+      if (!t) return;
+      h += '<tr><td>' + c + '</td><td>' + fmt(o.tc) + '</td><td>' + fmt(o.tas) + '</td><td>' + fmt(o.old) + '</td><td>' + fmt(o.other) +
+           '</td><td><b>' + fmt(t) + '</b></td><td>' + (100 * t / (total || 1)).toFixed(1) + '</td><td class="bar"><div class="b" style="width:' +
+           (100 * t / max).toFixed(1) + '%">' + KINDS.map(function(k, i){ return o[k] ? '<span class="k' + (i + 1) + '" style="width:' + (100 * o[k] / t).toFixed(1) + '%"></span>' : ''; }).join('') + '</div></td></tr>';
+    });
+    var all = { tc: 0, tas: 0, old: 0, other: 0 };
+    CHIPS.forEach(function(c){ KINDS.forEach(function(k){ all[k] += byChip[c][k]; }); });
+    h += '<tr class="sum"><td><span class="en">all</span><span class="de">alle</span></td><td>' + fmt(all.tc) + '</td><td>' + fmt(all.tas) + '</td><td>' + fmt(all.old) + '</td><td>' + fmt(all.other) + '</td><td>' + fmt(total) + '</td><td>100</td><td></td></tr>';
+    el('t_chip').innerHTML = h;
+
+    // by Tasmota version x chip
+    var used = CHIPS.filter(function(c){ return sumOf(byChip[c]) > 0; });
+    var vers = Object.keys(byVer).sort(vcmp);
+    h = '<tr><th>Tasmota</th>' + used.map(function(c){ return '<th>' + c.replace('ESP32-', '').replace('ESP32', 'ESP32') + '</th>'; }).join('') + '<th><span class="en">total</span><span class="de">gesamt</span></th></tr>';
+    vers.forEach(function(v){
+      var t = 0; used.forEach(function(c){ t += byVer[v][c]; });
+      h += '<tr><td>' + esc(v) + '</td>' + used.map(function(c){ return '<td>' + (byVer[v][c] ? fmt(byVer[v][c]) : '&ndash;') + '</td>'; }).join('') + '<td><b>' + fmt(t) + '</b></td></tr>';
+    });
+    el('t_ver').innerHTML = h;
+
+    // releases
+    h = '';
+    rels.forEach(function(r){
+      var list = r.assets.slice().sort(function(a, b){ return b.download_count - a.download_count; });
+      h += '<details><summary><b>' + esc(r.tag_name) + '</b> <span class="mut">' + esc((r.published_at || '').slice(0, 10)) +
+           (r.prerelease || /_pre$/i.test(r.tag_name) ? ' &middot; pre' : '') + '</span><span class="n">' + fmt(r._sum) + '</span></summary><table>' +
+           list.map(function(a){ var k = classify(a.name); return '<tr><td><a href="' + esc(a.browser_download_url) + '">' + esc(a.name) + '</a></td><td>' + esc(k.chip) + '</td><td>' + fmt(a.download_count) + '</td></tr>'; }).join('') +
+           '</table></details>';
+    });
+    el('rel').innerHTML = h || '<p class="mut">&ndash;</p>';
+    ['total', 'chip', 'version', 'releases'].forEach(function(id){ el(id).hidden = false; });
+  }
+  function sumOf(o){ return o.tc + o.tas + o.old + o.other; }
+
+  // ---- load: all pages of /releases, cached 10 min per browser tab ----
+  function load(page, acc){
+    return fetch('https://api.github.com/repos/' + REPO + '/releases?per_page=100&page=' + page)
+      .then(function(r){
+        if (!r.ok) throw new Error('GitHub API ' + r.status + (r.status === 403 ? ' (rate limit, try again later)' : ''));
+        return r.json();
+      })
+      .then(function(j){ acc = acc.concat(j); return j.length === 100 ? load(page + 1, acc) : acc; });
+  }
+  var cached = null;
+  try { cached = JSON.parse(sessionStorage.getItem('dlstat') || 'null'); } catch (e) {}
+  var p = cached && Date.now() - cached.t < 600000 ? Promise.resolve(cached.d) : load(1, []).then(function(d){
+    var slim = d.map(function(r){ return { tag_name: r.tag_name, published_at: r.published_at, prerelease: r.prerelease,
+      assets: r.assets.map(function(a){ return { name: a.name, download_count: a.download_count, browser_download_url: a.browser_download_url }; }) }; });
+    try { sessionStorage.setItem('dlstat', JSON.stringify({ t: Date.now(), d: slim })); } catch (e) {}
+    return slim;
+  });
+  p.then(function(d){
+    releases = d.sort(function(a, b){ return (b.published_at || '').localeCompare(a.published_at || ''); });
+    el('msg').hidden = true;
+    render();
+  }).catch(function(e){
+    el('msg').innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  });
+  el('pre').addEventListener('change', function(){ if (releases.length) render(); });
+  // numbers are formatted per language: redraw on a switch
+  for (var j = 0; j < sb.length; j++) sb[j].addEventListener('click', function(){ if (releases.length) render(); });
+})();
+</script>
+</body>
+</html>

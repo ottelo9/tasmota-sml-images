@@ -5,7 +5,7 @@
 Die fertigen Images findet ihr im Release Bereich. Einfach das korrekte Image für euren ESP herunterladen, entpacken und entweder über OTA oder über einen Flasher+Kabel übertragen.
 Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottelo.jimdofree.com/stromz%C3%A4hler-auslesen-tasmota/) -> eine neue Kurzanleitung nur für TinyC findet ihr [hier](https://ottelo.jimdofree.com/tasmota-tinyc/) oder hier auf dieser Seite. Welche Tasmota Features aktiviert/deaktiviert sind findet ihr im Release.  
   
-[Download Statistik](https://tooomm.github.io/github-release-stats/?username=ottelo9&repository=tasmota-sml-images)  
+[Download Statistik](https://tooomm.github.io/github-release-stats/?username=ottelo9&repository=tasmota-sml-images) · [nach Chip und Tasmota-Version](https://ottelo9.github.io/tasmota-sml-images/)  
 [ottelo.jimdofree.com](https://ottelo.jimdofree.com/stromz%C3%A4hler-auslesen-tasmota/)
 
 ### Inhalt
