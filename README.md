@@ -28,6 +28,7 @@ Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottel
   - [Infos](#infos)
   - [Testtools](#testtools)
   - [Debugging](#debugging)
+    - [Log mitschreiben, wenn die Weboberfläche nicht erreichbar ist](#log-mitschreiben-wenn-die-weboberfläche-nicht-erreichbar-ist)
 - [Welche Images welchen Funktionsumfang bieten, könnt ihr anhand dieser Features/Treiber erkennen](#welche-images-welchen-funktionsumfang-bieten-könnt-ihr-anhand-dieser-featurestreiber-erkennen)
 - [Safeboot aktualisieren (wird i.d.R. nicht benötigt)](#safeboot-aktualisieren-wird-idr-nicht-benötigt)
 - [Lizenz](#lizenz)
@@ -404,6 +405,25 @@ Die wird erst erstellt, wenn man folgendes mit in die [platformio_tasmota_cenv.i
   
 Die extrem große Datei liegt unter `\.pio\build\tasmota32xxx\firmware.asm`. Dort kann man dann exakt nach der Adresse suchen.  
 Für den C6 muss man aber noch die `obj-dump.py` anpassen, da der C6 dort fehlt. Ich habe einfach die Zeile vom C3 kopiert.
+
+#### Log mitschreiben, wenn die Weboberfläche nicht erreichbar ist
+Hängt die Weboberfläche, läuft MQTT meist weiter. Darüber kann Tasmota sein Log verschicken, so lässt es sich trotzdem mitschreiben.
+
+1. **Vorbereiten** (solange die Weboberfläche noch geht): Auf der Seite *Information* den **Topic** nachsehen, z.B. `tasmota_ABC123`. Dann unter *Tools → Console*:
+   ```
+   MqttLog 3
+   ```
+   Ab jetzt schickt Tasmota jede Log-Zeile bis Stufe 3 (Debug) zusätzlich unter `tele/<Topic>/LOGGING`.
+2. **Mitlesen:** Mit dem MQTT Explorer (oder in Home Assistant unter MQTT → „Auf ein Topic hören“) das Topic `tele/<Topic>/LOGGING` abonnieren.
+3. **Fehler auslösen** und ein bis zwei Minuten mitlaufen lassen. Das Log dieser Zeit als Text in das Issue kopieren.
+4. **Danach wieder ausschalten:**
+   ```
+   MqttLog 0
+   ```
+
+Ist die Weboberfläche schon weg, geht der Befehl auch per MQTT: Topic `cmnd/<Topic>/MqttLog`, Inhalt `3` (zum Ausschalten `0`).
+
+**Ohne MQTT (Syslog):** In der Konsole `Backlog SysLogHost <IP deines PCs>; SysLog 3` eingeben und auf dem PC einen Syslog-Empfänger laufen lassen, z.B. „Visual Syslog Server“ unter Windows (Port 514). Danach mit `SysLog 0` wieder ausschalten.
 
 ## Welche Images welchen Funktionsumfang bieten, könnt ihr anhand dieser Features/Treiber erkennen:
 **(1) Allgemeine Features (in beiden Varianten — `_tas` und `_tc`):**
