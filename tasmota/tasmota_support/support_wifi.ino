@@ -73,7 +73,7 @@ const uint8_t WIFI_RETRY_OFFSET_SEC = WIFI_RETRY_SECONDS;  // seconds
 // off, never reaches join_group() and leaves the cache cleared. The queue is FIFO so it precedes ENABLE.
 // Fork 21.11.2026: Builds with USE_EEBUS_HEMS (and TinyC, Berry, scripter, ...) start mDNS outside
 // USE_DISCOVERY, so the guard is simply ESP32. Without a running mDNS server mdns_netif_action() does nothing.
-#if defined(ESP32)
+#if defined(ESP32) && !defined(FIRMWARE_SAFEBOOT)   // safeboot: mdns component removed, no mdns.h
 #include "mdns.h"
 #define WIFI_MDNS_NETIF_CLEANUP
 static esp_netif_t *WifiMdnsLastSta = nullptr;

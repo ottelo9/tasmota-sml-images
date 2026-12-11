@@ -1,2 +1,2 @@
-30.11.2026 19:20
-https://github.com/gemu2015/Sonoff-Tasmota/commit/dcec65bc756352b1251a66898cc383bd0cc02344
+09.12.2026 17:45
+https://github.com/gemu2015/Sonoff-Tasmota/commit/0ac8f05f7834eb3c167c08a2a34fcf99375072be

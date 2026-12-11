@@ -2193,14 +2193,18 @@ bool UfsUploadFileWrite(uint8_t *upload_buf, size_t current_size) {
 void UfsUploadFileClose(void) {
 #ifdef ESP32
   // A large LittleFS close()/flush blocks the single-core loop for several seconds with the
-  // flash cache disabled. Tasmota subscribes loop() to the 5 s Task-WDT (enableLoopWDT() in
-  // tasmota.ino) and feeds it via delay()/yield(); a 7 s+ flush that calls neither would trip
-  // it. Suspend the loop-WDT only across the blocking close(), then restore Tasmota's default.
+  // flash cache disabled. With USE_ESP32_WDT Tasmota subscribes loop() to the 5 s Task-WDT
+  // (enableLoopWDT() in tasmota.ino) and feeds it via delay()/yield(); a 7 s+ flush that calls
+  // neither would trip it. Suspend the loop-WDT only across the blocking close(), then restore it.
+  // ⚠️ Only with USE_ESP32_WDT: without it the loop-WDT is off and delay() does not feed it, so an
+  // unconditional enableLoopWDT() here switched on a 5 s panic WDT that nothing fed (Andreas, 06.12.2026).
   // OsWatch (120 s, timer-driven) still backstops a genuine infinite hang.
+#ifdef USE_ESP32_WDT
   if (ufs_upload_big) { disableLoopWDT(); }
 #endif
+#endif
   ufs_upload_file.close();
-#ifdef ESP32
+#if defined(ESP32) && defined(USE_ESP32_WDT)
   if (ufs_upload_big) { feedLoopWDT(); enableLoopWDT(); }
 #endif
 #ifdef USE_TINYC

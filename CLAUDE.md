@@ -136,7 +136,11 @@ Ours on top of gemu's files (re-check on every adoption):
 - `xdrv_82_esp32_ethernet.ino`: WT32-ETH01 `Settings->eth_type = 0` (see Backports).
 - `tasmota.ino` (gemu does not change it): upstream file with `image_name[64]`.
 Not taken from gemu: `platformio_tasmota32.ini` (his Berry/LVGL lib_ignore and
-build tweaks; our envs have their own), `boards/esp32c6cdc.json` (no env uses it).
+build tweaks; our envs have their own), `boards/esp32c6cdc.json` (no env uses it),
+`xdrv_127_espsdr.ino` (ESP-SDR, only with `-DUSE_ESP_SDR`), and Theo's ESP32-S31
+template fix `0ac8f05f7` that gemu cherry-picked on 09.12.2026 (`tasmota_template.h`,
+`tasmota_types.h`, `support.ino`, two S31-only lines in `xdrv_01_9_webserver.ino`): it
+belongs to upstream after our base and touches no chip we build.
 
 - `sort_firmware.py` (post-script, last in `tasmota_ottelo_base` and `[ottelo_esp8266]`):
   moves `<env>.bin` / `.factory.bin` / `.bin.gz` from `build_output/firmware/` into

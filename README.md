@@ -18,6 +18,7 @@ Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottel
 - [TinyC (löst Script ab!)](#tinyc-löst-script-ab)
 - [Partitionslayout für TinyC-Images](#partitionslayout-für-tinyc-images)
   - [Partitionen ohne Factory-Flash umstellen — `chkpt`](#partitionen-ohne-factory-flash-umstellen--chkpt)
+  - [TinyC-Programme aus dem Flash starten (spart RAM)](#tinyc-programme-aus-dem-flash-starten-spart-ram)
 - [Tasmota Image selbst erstellen - Anleitung für ESP32 / ESP8266](#tasmota-image-selbst-erstellen---anleitung-für-esp32--esp8266)
   - [Wie verwenden?](#wie-verwenden)
   - [Kompilieren](#kompilieren)
@@ -144,6 +145,20 @@ In meinen Tasmota Images ist ein Partition-Manager eingebaut — du brauchst kei
 - Das Image zu groß für die aktuell konfigurierte app0 ist,
 - Ein zu altes Safeboot-Image vorhanden ist < 15.x,
 - Du das Layout sauber neu aufsetzen willst (z.B. nach einem unsauberen `chkpt`-Abbruch).
+
+#### TinyC-Programme aus dem Flash starten (spart RAM)
+Normalerweise lädt TinyC ein Programm (`.tcb`) komplett in den RAM. Ab TinyC 1.6.87 kann ein Programm stattdessen im **Plugin-Flash** liegen und direkt von dort laufen. Das spart bei `sml_chart_eco_shelly` etwa 40 KB und hilft vor allem ESP32-C3/C6 ohne PSRAM. Auf dem C3 läuft das Programm dabei etwa 5 % langsamer.
+
+Dafür braucht der ESP eine Plugin-Partition (`custom`), die man aber selbst anlegen kann:
+
+1. **Dateien sichern** (Tools > Manage File System, alle Dateien herunterladen, vor allem `*.pvs`, `tc_options.cfg`, `sml_meter.def`). ⚠️ Beim Anlegen der Partition wird das Dateisystem formatiert!
+2. In der Konsole: `chkpt a2` (nicht `TinyCChkpt`, das kennt nur `p`)
+   Legt eine Plugin-Partition mit 128 KB an (`a1` = 64 KB, `a2` = 128 KB, … höchstens `a8` = 512 KB) und nimmt den Platz vom Dateisystem. 128 KB ist empfehlenswert. Das Gerät startet danach von selbst neu, die Tasmota-Einstellungen bleiben erhalten.
+3. Die gesicherten Dateien wieder hochladen (Manage File System) und das Gerät einmal neu starten (`Restart 1`), damit die Programme wieder starten.
+4. Programm in den Flash verschieben: unter Tools > TinyC Console in der Slot-Zeile den Flash-Knopf drücken, oder in der Konsole `TinyCToFlash 0` (Slot 0). ⚠️ Danach einmal neu starten (`Restart 1`): Direkt nach dem Verschieben bricht das Programm bei mir noch mit „Frame locals NULL“ ab, nach dem Neustart läuft es aus dem Flash. Die Einstellungen und Daten bleiben erhalten.
+   Zurück ins Dateisystem: `TinyCToFs 0`.
+
+Wer neue Programme gleich in den Flash laden will: `TinyCFlash 1` (Standard ist 0 = Dateisystem). Passt ein Programm nicht mehr in den Flash, landet es automatisch wieder im Dateisystem. Wie viel RAM ein Slot belegt, steht in der TinyC Console in der Slot-Liste.
 
 ## Tasmota Image selbst erstellen - Anleitung für ESP32 / ESP8266
 In der user_config_override.h findet ihr eine Liste mit Features/Treibern (#define bzw. #undef), die ich für meine ESP Tasmota Images/Firmware verwende und auf ottelo.jimdofree.com zum Download anbiete. Die hier hochgeladenen Dateien können euch dabei helfen, ein eigenes angepasstes Tasmota Image für euren ESP mit Gitpod (oder Visual Studio) zu erstellen, wenn ihr mit dem ESP ein Stromzähler über ein Lesekopf auslesen wollt (SML) oder eine smarte Steckdose mit Energiemessfunktion (SonOff, Gosund, Shelly) habt und ihr die Liniendiagramme (Google Chart Script) für den Verbrauch haben wollt. Das passende Script findet ihr in meinem anderen Repo https://github.com/ottelo9/tasmota-sml-script.  

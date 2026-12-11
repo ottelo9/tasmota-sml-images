@@ -689,7 +689,7 @@ struct METER_DESC {
   uint8_t  eba_bus;          // EBA_BUS_* bus-sequence state
   uint8_t  eba_phase;        // EBA_* arbitration phase for this meter
   uint8_t  eba_restart;      // restart-on-clobber counter
-  uint32_t eba_syn_us;       // esp_timer_get_time() at the last observed SYN start
+  uint32_t eba_syn_us;       // micros() of the RX event that delivered the last SYN (i.e. its END, not the start bit)
   uint32_t eba_won, eba_lost, eba_late, eba_restarts;  // diagnostics
   uint32_t eba_arm_ms;       // millis() when the current request was armed (watchdog base)
   uint32_t eba_giveup;       // requests the watchdog dropped (never won the bus)
@@ -794,7 +794,9 @@ struct METER_DESC  meter_desc[MAX_METERS];
 #define EBA_ARB_MIN_US    4300
 #define EBA_ARB_MAX_US    4456
 #ifndef EBM_ARB_TX_LEAD_US
-#define EBM_ARB_TX_LEAD_US 700  // ESP32-C3 UART write()->wire latency; SCOPE-TUNE per target chip
+#define EBM_ARB_TX_LEAD_US 0    // UART write()->wire latency; SCOPE-TUNE per target chip. Must stay small: the RX event
+                                // arrives >= 4167 us after the SYN start bit, the window closes at 4456 us
+                                // (700 here = arbitration never fires after the 05.12.2026 fix)
 #endif
 #define EBA_MAX_RESTART   3     // restart arbitration up to N times if our byte gets clobbered
 #define EBA_REQ_TMO_MS    3000  // watchdog: drop a queued request that never wins, freeing the slot
@@ -2021,10 +2023,21 @@ int Ebm_QueueTelegram(uint32_t meter, uint8_t *body, uint8_t len) {
 // Write our master address into the spec window 4300..4456 us after the SYN start bit; the
 // EBM_ARB_TX_LEAD_US lead compensates the UART write()->wire latency. Returns 1 if written, else
 // 0 (too late this round). MUST be called from the per-symbol hot path, never the 50 ms loop.
+// Fix 05.12.2026 (Andreas, C6 sender): syn_us is the RX-event time, i.e. AFTER the whole SYN byte (10 bits =
+// EBA_SYN_SYM_US) plus the event-task latency -- not the SYN start bit the spec window refers to. The old
+// code treated it as the start bit, waited ~3.6 ms more and put QQ (7f) onto the bus ~8.5 ms after SYN
+// start: its dominant start bit then cleared bit 5 of the next master's ZZ (10 76 -> 10 56, 10 fe -> 10 de,
+// CRC errors on every listener; 0 errors with the sender's requests stopped, 12 in 10 min with them) and
+// 'late' never counted. Now: refer to the SYN start bit and never write outside the window (better to
+// miss a request than to corrupt someone else's telegram).
+#ifndef EBA_SYN_SYM_US
+#define EBA_SYN_SYM_US    4167  // one symbol (start + 8 data + stop) @2400 Bd
+#endif
 int Eba_WriteAddr(struct METER_DESC *mp, uint32_t syn_us) {
   if (!mp->meter_ss) { return 0; }
-  uint32_t since = micros() - syn_us;
-  if (since > EBA_ARB_MAX_US) { mp->eba_late++; return 0; }
+  if (mp->meter_ss->available()) { mp->eba_late++; return 0; }   // bytes already follow the SYN -> too late
+  uint32_t since = micros() - syn_us + EBA_SYN_SYM_US;           // time since the SYN start bit
+  if (since + EBM_ARB_TX_LEAD_US > EBA_ARB_MAX_US) { mp->eba_late++; return 0; }
   int32_t wait = (int32_t)EBA_ARB_MIN_US - (int32_t)since - (int32_t)EBM_ARB_TX_LEAD_US;
   if (wait > 0) { delayMicroseconds((unsigned int)wait); }
   uint8_t qq = mp->ebm_qq;

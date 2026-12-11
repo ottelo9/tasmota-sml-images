@@ -54,6 +54,7 @@ extern "C" {
 // (client_setLinger). ESP8266 path doesn't expose setSocketOption().
 #include <lwip/sockets.h>
 #ifdef ESP32
+#include "soc/gpio_struct.h"
 #include "esp_mmu_map.h"      // esp_mmu_map(): the P4 fallback in Setplugins()
 #endif
 #endif
@@ -118,6 +119,7 @@ extern FS *ffsp;
 // Forward declaration so the command table can reference it.
 void Blib_test(void);
 void Mcpwm_selftest(void);
+void Tcb_find_cmd(void);
 
 //  command line commands
 const char kModuleCommands[] PROGMEM = "|"// no Prefix
@@ -130,7 +132,8 @@ const char kModuleCommands[] PROGMEM = "|"// no Prefix
   "chkpt" "|"
   "hbn" "|"
   "blibtest" "|"
-  "mcpwmt"
+  "mcpwmt" "|"
+  "tcbfind"
   ;
 
 void (* const ModuleCommand[])(void) PROGMEM = {
@@ -140,6 +143,7 @@ void (* const ModuleCommand[])(void) PROGMEM = {
 #endif
    ,&Blib_test
    ,&Mcpwm_selftest
+ ,&Tcb_find_cmd
 };
 
 #ifdef ESP32
@@ -2302,10 +2306,15 @@ static uint32_t tmod_mcpwm_setup(uint32_t cfg_addr) {
      || mcpwm_new_generator(m->oper[i], &gl, &m->gen[i][1]) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
     mcpwm_comparator_set_compare_value(m->cmp[i], m->half);   // duty 0
     // high side: high from the up-count compare to the down-count compare (high time = 2 * (half - cmp))
+#if ESP_IDF_VERSION_MAJOR >= 6   // IDF 6: one action per call
+    mcpwm_generator_set_action_on_compare_event(m->gen[i][0], MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   m->cmp[i], MCPWM_GEN_ACTION_HIGH));
+    mcpwm_generator_set_action_on_compare_event(m->gen[i][0], MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, m->cmp[i], MCPWM_GEN_ACTION_LOW));
+#else
     mcpwm_generator_set_actions_on_compare_event(m->gen[i][0],
       MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   m->cmp[i], MCPWM_GEN_ACTION_HIGH),
       MCPWM_GEN_COMPARE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, m->cmp[i], MCPWM_GEN_ACTION_LOW),
       MCPWM_GEN_COMPARE_EVENT_ACTION_END());
+#endif
     // low side = inverted high side, dead time on both edges (rising delay on A, falling delay on the inverted B)
     mcpwm_dead_time_config_t d1 = {}; d1.posedge_delay_ticks = dt;
     mcpwm_dead_time_config_t d2 = {}; d2.negedge_delay_ticks = dt; d2.flags.invert_output = true;
@@ -2315,10 +2324,15 @@ static uint32_t tmod_mcpwm_setup(uint32_t cfg_addr) {
     mcpwm_brake_config_t bc = {}; bc.fault = m->fault; bc.brake_mode = MCPWM_OPER_BRAKE_MODE_OST;
     mcpwm_operator_set_brake_on_fault(m->oper[i], &bc);
     for (int k = 0; k < 2; k++) {
+#if ESP_IDF_VERSION_MAJOR >= 6
+      mcpwm_generator_set_action_on_brake_event(m->gen[i][k], MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW));
+      mcpwm_generator_set_action_on_brake_event(m->gen[i][k], MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW));
+#else
       mcpwm_generator_set_actions_on_brake_event(m->gen[i][k],
         MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_UP,   MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW),
         MCPWM_GEN_BRAKE_EVENT_ACTION(MCPWM_TIMER_DIRECTION_DOWN, MCPWM_OPER_BRAKE_MODE_OST, MCPWM_GEN_ACTION_LOW),
         MCPWM_GEN_BRAKE_EVENT_ACTION_END());
+#endif
     }
   }
   if (mcpwm_timer_enable(m->timer) != ESP_OK) { tmod_mcpwm_delete((uint32_t)m); return 0; }
@@ -2406,12 +2420,19 @@ int32_t tmod_ext_call(uint32_t sel, uint32_t a, uint32_t b, uint32_t c) {
     case 10: return (int32_t) SqrtInt((uint32_t)a);
     case 11: return (int32_t) GetPin((uint32_t)a);
     case 12: DigitalWrite((uint32_t)a,(uint32_t)b,(uint32_t)c); return 0; // void
+#ifdef ESP32
     case 13: return (int32_t)(uint32_t) esp_timer_get_time();            // micros()
+#else
+    case 13: return (int32_t)(uint32_t) micros();
+#endif
     case 14: return (int32_t) tmod_mcpwm_setup(a);            // MCPWM 6PWM setup -> handle
     case 15: tmod_mcpwm_duty(a, b, c); return 0;                          // duty u<<16|v, w (16 bit)
     case 16: return tmod_mcpwm_enable(a, b);                              // 0 = brake, 1 = release
     case 17: tmod_mcpwm_delete(a); return 0;
     case 18: tmod_i2c_clock(a, b); return 0;                              // I2C clock of bus a
+#if defined(ESP32) && defined(USE_ESP_SDR)
+    case 19: return SdrHostCall(a, b, c);                                 // SDR plugin: hardware primitives of xdrv_127_espsdr.ino (a = op)
+#endif
   }
   return 0;
 }
@@ -2600,7 +2621,7 @@ uint32_t tmod_serialdispatch(uint32_t sel, uint32_t p1, uint32_t p2, uint32_t p3
       break;
 #endif
 
-#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C5)       // C5: the arduino-libs ship no legacy twai_* driver (18.11.2026)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C5) && !defined(CONFIG_IDF_TARGET_ESP32S31)       // C5/S31: the arduino-libs ship no legacy twai_* driver (18.11.2026)
     case 70:
       return twai_driver_install((twai_general_config_t *)p1, (twai_timing_config_t*)p2, (twai_filter_config_t*)p3);
     case 71:
@@ -2903,7 +2924,7 @@ void tmod_vTaskExitCritical( void *mux ) {
 // out_w1ts / enable_w1tc / enable_w1ts) as structs (gpio_in_reg_t, …), so the raw
 // 32-bit word must be reached via .val — exactly like the bank-1 (pin>=32) regs
 // below already do. Other targets keep GPIO.in / GPIO.out_w1tc as plain words.
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S31)
   #define TMOD_GPIO_IN           (GPIO.in.val)
   #define TMOD_GPIO_OUT_W1TC(m)  (GPIO.out_w1tc.val  = (m))
   #define TMOD_GPIO_OUT_W1TS(m)  (GPIO.out_w1ts.val  = (m))
@@ -3612,11 +3633,13 @@ uint32_t pagesize;
 #ifdef ESP32
 const esp_partition_t *flash_pptr;
 spi_flash_mmap_handle_t map_handle;
+const uint8_t *data_ptr;                  // second mapping of the same partition as DATA (byte reads allowed on Xtensa), nullptr if it failed
+spi_flash_mmap_handle_t data_handle;
 #endif
 uint8_t *module_input_buffer;
 uint8_t *module_input_ptr;
 uint16_t module_bytes_read;
-uint16_t module_size;
+uint32_t module_size;
 char   mod_name[16];
 uint8_t upload_error;
 uint32_t eeprom_start_block;
@@ -3648,7 +3671,10 @@ MODULES_TABLE modules[MAX_PLUGINS];
 
 // RAM of a module for the directory: MODULE_MEMORY (mem_size) plus what an
 // initialized module reports for pFUNC_GET_RAM (heap it allocated itself).
+uint32_t Plugin_tcb_ram(uint32_t idx);   // RAM of the TinyC slot that runs this xtcb module (0 = not running); defined behind Plugin_find_data
 static uint32_t Get_mod_ram(uint32_t idx) {
+  uint32_t tram = Plugin_tcb_ram(idx);
+  if (tram) { return tram; }
   uint32_t ram = modules[idx].mem_size;
   if (modules[idx].mod_addr && modules[idx].flags.initialized) {
     const FLASH_MODULE *fm = (FLASH_MODULE*)modules[idx].mod_addr;
@@ -3672,7 +3698,11 @@ void Setplugins(void) {
   // align to sector start
   plugins.free_flash_start =  (plugins.free_flash_start + plugins.pagesize) & (plugins.pagesize-1^0xffffffff);
   plugins.free_flash_end   =  (plugins.free_flash_end + plugins.pagesize) & (plugins.pagesize-1^0xffffffff);
-  plugins.ready = true;
+  // The cache maps only the first MB of flash at 0x40200000 (irom0 is limited to 0xfeff0 in every eagle.flash.*.ld).
+  // The free sketch space reaches up to the file system (2 MB on 4M2M), but code or data above 1 MB is not
+  // reachable through the mapping: keep plugins inside the window.
+  if (plugins.free_flash_end > 0x100000) { plugins.free_flash_end = 0x100000; }
+  plugins.ready = (plugins.free_flash_start < plugins.free_flash_end);
 #endif
 #ifdef ESP32
   plugins.pagesize = SPI_FLASH_SEC_SIZE;
@@ -3761,6 +3791,30 @@ void Setplugins(void) {
     plugins.flashbase = 0;
     AddLog(LOG_LEVEL_INFO,PSTR("Plugins-> start: %08x, end: %08x"),plugins.free_flash_start, plugins.free_flash_end);
     plugins.ready = true;
+    // A DATA mapping of the same partition, for MODULE_TYPE_TCB bodies: the INSTRUCTION mapping above only allows 32-bit loads on
+    // Xtensa, and the TinyC VM reads its bytecode byte by byte. Not needed (and not fatal if it fails) for code plugins.
+    plugins.data_ptr = nullptr;
+    {
+      const void *dptr = nullptr;
+#if ESP_IDF_VERSION_MAJOR < 5
+      esp_err_t derr = esp_partition_mmap(plugins.flash_pptr, 0, plugins.flash_pptr->size, SPI_FLASH_MMAP_DATA, &dptr, &plugins.data_handle);
+#else
+      esp_err_t derr = esp_partition_mmap(plugins.flash_pptr, 0, plugins.flash_pptr->size, ESP_PARTITION_MMAP_DATA, &dptr, &plugins.data_handle);
+#endif
+      if (derr == ESP_OK && dptr) {
+        plugins.data_ptr = (const uint8_t *)dptr;
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+        // The shared mapping hands back the INSTRUCTION address (0x42xxxxxx) again, and byte loads there fault (LoadStoreError, seen on .39).
+        // The S3 icache (0x42000000) and dcache (0x3C000000) windows use the same MMU table, so the data alias is the same offset.
+        if ((uint32_t)dptr >= 0x42000000 && (uint32_t)dptr < 0x44000000) {
+          plugins.data_ptr = (const uint8_t *)(0x3C000000 + ((uint32_t)dptr - 0x42000000));
+        }
+#endif
+        AddLog(LOG_LEVEL_DEBUG, PSTR("Plugins: DATA mapping at %08x"), (unsigned)dptr);
+      } else {
+        AddLog(LOG_LEVEL_INFO, PSTR("Plugins: DATA mapping failed (err %d), TCB bodies only usable on RISC-V"), (int)derr);
+      }
+    }
   } else {
     plugins.ready = false;
     AddLog(LOG_LEVEL_INFO,PSTR("Plugins: Partition not found"));
@@ -3948,7 +4002,9 @@ uint32_t eeprom_block;
           // the gap above them and be accepted even though writing
           // it would overflow the partition end — flash corruption
           // → crashes on iniz with NULL/garbage in module_header.
-          if ((uint32_t)bp >= plugins.free_flash_end) {
+          // free_flash_end is a flash offset on ESP8266 (flashbase 0x40200000) and a mapped address on ESP32 (flashbase 0):
+          // compare like with like, or on ESP8266 every pointer is "past the end" and no plugin ever fits
+          if ((uint32_t)bp - plugins.flashbase >= plugins.free_flash_end) {
             free = 0;
             break;
           }
@@ -3991,6 +4047,7 @@ uint32_t Store_Module_Block(uint8_t *fdesc, uint8_t index) {
     const FLASH_MODULE *fm = (FLASH_MODULE*)fdesc;
     new_pc = (uint32_t)eeprom_block + plugins.flashbase;
 
+    if (fm->type != MODULE_TYPE_TCB) {   // data module (xtcb): nothing to relocate or link, header stays as packed
     uint32_t offset = new_pc - fm->mod_start_org;
     uint32_t *lp = (uint32_t*)&fm->execution_offset; 
     *lp = offset;
@@ -4003,11 +4060,15 @@ uint32_t Store_Module_Block(uint8_t *fdesc, uint8_t index) {
 
     lp = (uint32_t*)&fm->jtab;
     *lp = (uint32_t)&MODULE_JUMPTABLE;
+    }
 
 #endif // ESP8266
 
 #ifdef ESP32
     FLASH_MODULE *fm = (FLASH_MODULE*)fdesc;
+    if (fm->type == MODULE_TYPE_TCB) {
+      new_pc = eeprom_block;              // data module: nothing to relocate or link
+    } else {
     fm->execution_offset = (uint32_t)eeprom_block - fm->mod_start_org;
 
     uint32_t *lp = (uint32_t*)&fm->mod_func_execute;
@@ -4016,6 +4077,7 @@ uint32_t Store_Module_Block(uint8_t *fdesc, uint8_t index) {
     fm->mtv = (uint32_t)&modules[index];
     fm->jtab = (uint32_t)&MODULE_JUMPTABLE;
     new_pc = eeprom_block;
+    }
 #endif // ESP32
   }
 
@@ -4125,7 +4187,53 @@ void AddModules(void) {
   }
 }
 
-const char mod_types[] PROGMEM = "xsns|xlgt|xnrg|xdrv|xblb|";
+const char mod_types[] PROGMEM = "xsns|xlgt|xnrg|xdrv|xblb|xtcb|";
+
+// Type word of a module header, read with a 32-bit load (the partition is mapped through the instruction bus, no byte loads on Xtensa).
+// MODULE_TYPE_TCB entries are DATA: they have no code, no jump table and are never initialised.
+static inline bool Module_is_tcb(const void *mod_addr) {
+  if (!mod_addr) { return false; }
+  const volatile uint32_t *w = (const volatile uint32_t *)mod_addr;   // sync, arch, type, ...
+  return w[2] == MODULE_TYPE_TCB;
+}
+
+#define MODULE_TCB_HEADER_SIZE 128   // header (padded) in front of the TCB bytes; fm->size covers header + body
+
+// Find a MODULE_TYPE_TCB entry by name (compared on the first 15 characters, the size of the header name) and return a pointer to its
+// body (mapped as DATA where possible), the body size and the CRC32 the packer stored in the header. false = not there.
+bool Plugin_find_data(const char *name, const uint8_t **body, uint32_t *size, uint32_t *crc) {
+  if (!plugins.ready || !name || !*name) { return false; }
+  char want[16];
+  strlcpy(want, name, sizeof(want));
+  for (uint8_t cnt = 0; cnt < MAX_PLUGINS; cnt++) {
+    if (!modules[cnt].mod_addr || !Module_is_tcb(modules[cnt].mod_addr)) { continue; }
+    uint32_t hdr[MODULE_TCB_HEADER_SIZE / 4];
+    const volatile uint32_t *mp = (const volatile uint32_t *)modules[cnt].mod_addr;
+    for (uint32_t w = 0; w < MODULE_TCB_HEADER_SIZE / 4; w++) { hdr[w] = mp[w]; }
+    const FLASH_MODULE *fm = (const FLASH_MODULE *)hdr;
+    char have[17];
+    memcpy(have, fm->name, 16);
+    have[16] = 0;
+    have[15] = 0;
+    if (strcmp(have, want) != 0) { continue; }
+    uint32_t total = fm->size;
+    if (total <= MODULE_TCB_HEADER_SIZE) { return false; }
+    const uint8_t *base = (const uint8_t *)modules[cnt].mod_addr;
+#ifdef ESP32
+    if (plugins.data_ptr) {
+      base = plugins.data_ptr + ((uint32_t)modules[cnt].mod_addr - plugins.free_flash_start);
+    }
+#ifndef __riscv
+    else { return false; }                 // Xtensa: no byte loads on the instruction mapping
+#endif
+#endif
+    *body = base + MODULE_TCB_HEADER_SIZE;
+    *size = total - MODULE_TCB_HEADER_SIZE;
+    if (crc) { *crc = fm->mod_start_org; }
+    return true;
+  }
+  return false;
+}
 
 // show all linked modules
 void Module_mdir(void) {
@@ -4662,8 +4770,44 @@ static void tc_blib_register_module(uint8_t module_idx) {
          module_idx + 1, added, tc_blib_reg_count, TC_BLIB_REG_SIZE);
 }
 
+// tcbfind <name>: look up an xtcb module and read its body BYTE-wise (CRC32) to prove byte access to the mapping.
+void Tcb_find_cmd(void) {
+  const uint8_t *body = nullptr; uint32_t size = 0, crc = 0;
+  if (!XdrvMailbox.data_len || !Plugin_find_data(XdrvMailbox.data, &body, &size, &crc)) {
+    ResponseCmndChar_P(PSTR("not found"));
+    return;
+  }
+  uint32_t c = 0xffffffff;
+  for (uint32_t i = 0; i < size; i++) {
+    c ^= pgm_read_byte(&body[i]);   // ESP8266: body is in the iROM window, a plain byte load is Exception 3
+    for (uint8_t b = 0; b < 8; b++) { c = (c >> 1) ^ (0xEDB88320 & (0 - (c & 1))); }
+  }
+  c = ~c;
+  Response_P(PSTR("{\"tcbfind\":{\"size\":%u,\"crc\":\"%08x\",\"calc\":\"%08x\",\"byte0\":%u,\"ok\":%d}}"),
+            (unsigned)size, (unsigned)crc, (unsigned)c, (unsigned)body[0], c == crc);
+}
+
+// RAM used by the TinyC slot that runs the xtcb module `idx` (the program itself costs no RAM, but its globals, stack, constants, heap do).
+// 0 for a module that is not an xtcb, or an xtcb no slot runs. The TinyC side knows the slots, see TinyCRamOfModule().
+#if defined(USE_TINYC) && defined(USE_UFILESYS) && (defined(ESP32) || defined(USE_TINYC_FLASH_EXEC))   // same as TC_XTCB in xdrv_124_tinyc_vm.h
+uint32_t TinyCRamOfModule(const char *name);
+uint32_t Plugin_tcb_ram(uint32_t idx) {
+  if (idx >= MAX_PLUGINS || !modules[idx].mod_addr || !Module_is_tcb(modules[idx].mod_addr)) { return 0; }
+  uint32_t hdr[MODULE_TCB_HEADER_SIZE / 4];
+  const volatile uint32_t *mp = (const volatile uint32_t *)modules[idx].mod_addr;
+  for (uint32_t w = 0; w < MODULE_TCB_HEADER_SIZE / 4; w++) { hdr[w] = mp[w]; }
+  char nm[17];
+  memcpy(nm, ((const FLASH_MODULE *)hdr)->name, 16);
+  nm[15] = 0; nm[16] = 0;
+  return TinyCRamOfModule(nm);
+}
+#else
+uint32_t Plugin_tcb_ram(uint32_t idx) { return 0; }
+#endif
+
 int32_t Init_module(uint32_t module) {
   if (module >= MAX_PLUGINS) return 0;   // SECURITY: bound web-supplied index
+  if (Module_is_tcb(modules[module].mod_addr)) { return 0; }   // data module, nothing to initialise
   if (modules[module].mod_addr && !modules[module].flags.initialized) {
     // Restore pins from /<MODNAME>.cfg (if present) before the plugin inits, so
     // a re-uploaded plugin keeps its pins without the user re-entering them.
@@ -5628,7 +5772,12 @@ void Module_upload() {
       }
       char enblid[8];
       sprintf_P(enblid,PSTR("enb%d"),cnt);
-      WSContentSend_P(HTTP_MODULES_COMMONc, cp, uval, enblid, cnt + 1);
+      if (mtype == MODULE_TYPE_TCB) {
+        // data module: nothing to initialise, so no init checkbox -- only delete
+        WSContentSend_P(PSTR("<td></td><td><a href='modu?delete=%d' onclick=\"return confirm('delete module ?')\">&#128293;</a></td>"), cnt + 1);
+      } else {
+        WSContentSend_P(HTTP_MODULES_COMMONc, cp, uval, enblid, cnt + 1);
+      }
 
     }
   }
@@ -5651,6 +5800,10 @@ bool Check_Arch(FLASH_MODULE *fm) {
       AddLog(LOG_LEVEL_INFO,PSTR("module sync error"));
       plugins.upload_error = MOD_UPL_ERR_SYNC;
       return false;
+    }
+
+    if (fm->type == MODULE_TYPE_TCB) {
+      return true;   // pure data: no code, so no architecture or revision to check
     }
 
     uint32_t mod_arch = fm->arch & 0x000000ff;
@@ -5802,6 +5955,118 @@ void Module_upload_stop(void) {
     plugins.module_input_buffer = nullptr;   // avoid double-free if stop runs twice
   }
 }
+
+#ifdef ESP32
+// Store `data` (a .tcb, size bytes) as MODULE_TYPE_TCB module `name` in the plugin partition, replacing a module of that name.
+// The caller must have stopped everything that runs from the old copy. Layout and header as tcb2plug.py: 128-byte header
+// (sync, type, name, size = header + body, CRC32 of the body in the mod_start_org word) in front of the body. The body is
+// written first and the header last, so a power failure in between leaves no half module that looks valid.
+bool Plugin_store_data(const char *name, const uint8_t *data, uint32_t size) {
+  if (!plugins.ready || !plugins.flash_pptr || !name || !*name || strlen(name) > 15 || !data || !size) { return false; }
+  char nm[16];
+  strlcpy(nm, name, sizeof(nm));
+  uint32_t total = MODULE_TCB_HEADER_SIZE + size;
+  uint32_t alloc = ((total / SPI_FLASH_SEC_SIZE) + 1) * SPI_FLASH_SEC_SIZE;   // same rule as Module_upload_write
+
+  uint32_t crc = 0xffffffff;
+  static const uint32_t tab[16] = { 0x00000000,0x1DB71064,0x3B6E20C8,0x26D930AC,0x76DC4190,0x6B6B51F4,0x4DB26158,0x5005713C,
+                                    0xEDB88320,0xF00F9344,0xD6D6A3E8,0xCB61B38C,0x9B64C2B0,0x86D3D2D4,0xA00AE278,0xBDBDF21C };
+  for (uint32_t i = 0; i < size; i++) { crc ^= data[i]; crc = (crc >> 4) ^ tab[crc & 15]; crc = (crc >> 4) ^ tab[crc & 15]; }
+  crc = ~crc;
+
+  Unlink_Named_Module(nm);
+  int8_t slot = Check_Slots();
+  if (slot < 0) { AddLog(LOG_LEVEL_INFO, PSTR("Plugins: no free module slot for xtcb '%s'"), nm); return false; }
+  uint16_t block;
+  uint32_t addr = Module_CheckFree(alloc, &block);
+  if (!addr) { AddLog(LOG_LEVEL_INFO, PSTR("Plugins: no room for xtcb '%s' (%u bytes)"), nm, (unsigned)alloc); return false; }
+  uint32_t offset = addr - plugins.free_flash_start;
+
+  esp_err_t err = esp_partition_erase_range(plugins.flash_pptr, offset, alloc);
+  if (err == ESP_OK) { err = esp_partition_write(plugins.flash_pptr, offset + MODULE_TCB_HEADER_SIZE, data, size); }
+  if (err == ESP_OK) {
+    uint32_t hdr[MODULE_TCB_HEADER_SIZE / 4] = {0};
+    hdr[0] = MODULE_SYNC;
+    hdr[2] = MODULE_TYPE_TCB;
+    hdr[3] = 1;
+    memcpy(&hdr[4], nm, strlen(nm));          // name[16] at byte 16, zero padded
+    hdr[10] = total;                          // size, byte 40
+    hdr[14] = crc;                            // mod_start_org, byte 56
+    err = esp_partition_write(plugins.flash_pptr, offset, hdr, sizeof(hdr));
+  }
+  if (err != ESP_OK) {
+    AddLog(LOG_LEVEL_ERROR, PSTR("Plugins: storing xtcb '%s' FAILED (err %d)"), nm, (int)err);
+    return false;
+  }
+  strlcpy(plugins.mod_name, nm, sizeof(plugins.mod_name));
+  Set_Module_Start(slot, addr);
+  return true;
+}
+#endif
+
+#ifdef ESP8266
+// ESP8266 version of Plugin_store_data() above: same layout and order (body first, header last). The plugin area is
+// the free sketch space; Module_CheckFree() returns a flash offset, the module address is that offset in the iROM
+// window. `data` must be in RAM. ESP.flashWrite() wants a 32-bit aligned source and a length in whole words, so the
+// body goes through a small word buffer, the last word padded with 0xff.
+bool Plugin_store_data(const char *name, const uint8_t *data, uint32_t size) {
+  if (!plugins.ready || !name || !*name || strlen(name) > 15 || !data || !size) { return false; }
+  char nm[16];
+  strlcpy(nm, name, sizeof(nm));
+  uint32_t total = MODULE_TCB_HEADER_SIZE + size;
+  uint32_t alloc = ((total / SPI_FLASH_SEC_SIZE) + 1) * SPI_FLASH_SEC_SIZE;   // same rule as Module_upload_write
+
+  uint32_t crc = 0xffffffff;
+  static const uint32_t tab[16] PROGMEM = { 0x00000000,0x1DB71064,0x3B6E20C8,0x26D930AC,0x76DC4190,0x6B6B51F4,0x4DB26158,0x5005713C,
+                                            0xEDB88320,0xF00F9344,0xD6D6A3E8,0xCB61B38C,0x9B64C2B0,0x86D3D2D4,0xA00AE278,0xBDBDF21C };
+  for (uint32_t i = 0; i < size; i++) {
+    crc ^= data[i];
+    crc = (crc >> 4) ^ pgm_read_dword(&tab[crc & 15]);
+    crc = (crc >> 4) ^ pgm_read_dword(&tab[crc & 15]);
+  }
+  crc = ~crc;
+
+  Unlink_Named_Module(nm);
+  int8_t slot = Check_Slots();
+  if (slot < 0) { AddLog(LOG_LEVEL_INFO, PSTR("Plugins: no free module slot for xtcb '%s'"), nm); return false; }
+  uint16_t block;
+  uint32_t addr = Module_CheckFree(alloc, &block);   // flash offset
+  if (!addr) { AddLog(LOG_LEVEL_INFO, PSTR("Plugins: no room for xtcb '%s' (%u bytes)"), nm, (unsigned)alloc); return false; }
+
+  bool ok = true;
+  for (uint32_t sec = 0; ok && sec < alloc / SPI_FLASH_SEC_SIZE; sec++) {
+    ok = ESP.flashEraseSector(addr / SPI_FLASH_SEC_SIZE + sec);
+    yield();
+  }
+  uint32_t wbuf[64];
+  for (uint32_t pos = 0; ok && pos < size; pos += sizeof(wbuf)) {
+    uint32_t n = size - pos;
+    if (n > sizeof(wbuf)) { n = sizeof(wbuf); }
+    memset(wbuf, 0xff, sizeof(wbuf));
+    memcpy(wbuf, data + pos, n);
+    ok = ESP.flashWrite(addr + MODULE_TCB_HEADER_SIZE + pos, wbuf, (n + 3) & ~3);
+    if (!(pos & 0xfff)) { yield(); }
+  }
+  if (ok) {
+    uint32_t hdr[MODULE_TCB_HEADER_SIZE / 4] = {0};
+    hdr[0] = MODULE_SYNC;
+    hdr[1] = CURR_ARCH;
+    hdr[2] = MODULE_TYPE_TCB;
+    hdr[3] = 1;
+    memcpy(&hdr[4], nm, strlen(nm));          // name[16] at byte 16, zero padded
+    hdr[10] = total;                          // size, byte 40
+    hdr[14] = crc;                            // mod_start_org, byte 56
+    ok = ESP.flashWrite(addr, hdr, sizeof(hdr));
+  }
+  if (!ok) {
+    AddLog(LOG_LEVEL_ERROR, PSTR("Plugins: storing xtcb '%s' FAILED"), nm);
+    return false;
+  }
+  strlcpy(plugins.mod_name, nm, sizeof(plugins.mod_name));
+  Set_Module_Start(slot, addr + plugins.flashbase);
+  return true;
+}
+#endif  // ESP8266
 
 // ---- generic raw upload of a blob into a named DATA partition ----------------
 // Populates a partition created with "chkpt n <name> <kb>" (TTS voice, font,

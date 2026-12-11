@@ -535,7 +535,72 @@ void tc_ble_srv_set(int h, const uint8_t *buf, int len, int notify) {
 void tc_ble_srv_stop(void) { tc_srv.stop_req = 1; }
 
 // MAIN task: build the server once NimBLE is up; apply pending setValue/notify.
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Raw advertising (bleAdvRaw / bleAdvBusy): send an arbitrary ADV_NONCONN_IND from an
+// arbitrary random address. Made for cheap ceiling-lamp remotes (HF1630E, "HFKJ") that
+// speak nothing but BLE advertising from a fixed fake address; a script can replay or
+// build their packets. The VM task only fills a request; the GAP calls run on the main
+// task in tc_ble_adv_loop() (called from tc_ble_srv_loop(), every 50 ms).
+// ─────────────────────────────────────────────────────────────────────────────
+static struct {
+  uint8_t  addr[6];          // LSB first (NimBLE order)
+  uint8_t  data[31];
+  uint8_t  len;
+  uint16_t ms;
+  volatile uint8_t req;      // 1 = start, 2 = stop
+  uint8_t  active;
+  uint32_t until;
+} tc_adv;
+
+int tc_ble_adv_raw(const uint8_t *addr_msb, const uint8_t *data, int len, int ms) {
+  if (ms <= 0 || len <= 0) { tc_adv.req = 2; return 1; }
+  if (len > 31) { len = 31; }
+  if (ms > 10000) { ms = 10000; }
+  for (int i = 0; i < 6; i++) { tc_adv.addr[i] = addr_msb[5 - i]; }
+  memcpy(tc_adv.data, data, len);
+  tc_adv.len = len;
+  tc_adv.ms = ms;
+  tc_adv.req = 1;
+  return 1;
+}
+
+int tc_ble_adv_busy(void) { return (tc_adv.req == 1 || tc_adv.active) ? 1 : 0; }
+
+static void tc_ble_adv_loop(void) {
+  uint8_t req = tc_adv.req;
+  if (req == 2 || (tc_adv.active && (int32_t)(millis() - tc_adv.until) >= 0)) {
+    if (ble_gap_adv_active()) { ble_gap_adv_stop(); }
+    tc_adv.active = 0;
+    if (req == 2) { tc_adv.req = 0; }
+    if (req != 1) { return; }
+  }
+  if (req != 1) { return; }
+  if (!NimBLEDevice::isInitialized()) { return; }      // wait for BLE_ESP32 to bring NimBLE up
+  tc_adv.req = 0;
+  if (ble_gap_adv_active()) { ble_gap_adv_stop(); }
+  int rc = ble_hs_id_set_rnd(tc_adv.addr);
+  if (rc == 0) { rc = ble_gap_adv_set_data(tc_adv.data, tc_adv.len); }
+  if (rc == 0) {
+    struct ble_gap_adv_params p;
+    memset(&p, 0, sizeof(p));
+    p.conn_mode = BLE_GAP_CONN_MODE_NON;   // ADV_NONCONN_IND, like the remotes
+    p.disc_mode = BLE_GAP_DISC_MODE_NON;
+    p.itvl_min  = 32;                      // 20 ms in 0.625 ms units, the minimum for NONCONN
+    p.itvl_max  = 32;
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_RANDOM, nullptr, BLE_HS_FOREVER, &p,
+                           [](struct ble_gap_event *, void *) -> int { return 0; }, nullptr);
+  }
+  if (rc) {
+    AddLog(LOG_LEVEL_ERROR, PSTR("BLE: bleAdvRaw failed rc=%d"), rc);
+    return;
+  }
+  tc_adv.active = 1;
+  tc_adv.until = millis() + tc_adv.ms;
+}
+
 void tc_ble_srv_loop(void) {
+  tc_ble_adv_loop();   // raw advertising (bleAdvRaw) shares this main-task tick
   if (tc_srv.stop_req) {
     tc_srv.stop_req = 0;
     if (tc_srv.built) {

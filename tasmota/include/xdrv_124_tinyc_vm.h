@@ -69,10 +69,76 @@ bool tc_current_is_spawn_worker();
 // implementing protocols that need symmetric crypto (Local Tuya, MQTT-TLS
 // fingerprinting, encrypted SML decoders, custom signed REST APIs, etc.).
 #ifdef ESP32
+#if __has_include(<mbedtls/aes.h>)
+// mbedTLS 2.x / 3.x (IDF <= 5.5): the classic API
 #include <mbedtls/aes.h>
 #include <mbedtls/sha256.h>
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>     // base64Enc() syscall (request signing, e.g. Bluelink stamp)
+static inline int tc_crypto_aes_ecb(const uint8_t *key, int enc, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_ecb(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_aes_cbc(const uint8_t *key, int enc, size_t len, uint8_t *iv, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_cbc(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, len, iv, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_sha256(const uint8_t *in, size_t len, uint8_t *out) { return mbedtls_sha256(in, len, out, 0); }
+static inline int tc_crypto_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *in, size_t len, uint8_t *out) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  return mbedtls_md_hmac(info, key, klen, in, len, out);
+}
+static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
+  const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+  if (!info) return -1;                  // MD5 not compiled into mbedtls
+  return mbedtls_md(info, in, len, out);
+}
+#else
+// mbedTLS 4.x (IDF 6.x, e.g. ESP32-S31): the classic md/aes/sha256 headers moved to mbedtls/private/ and the generic
+// md API (mbedtls_md_hmac, mbedtls_md) is gone -> AES and SHA-256 keep the private API, HMAC and MD5 go through PSA.
+#define MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS
+#include <mbedtls/private/aes.h>
+#include <mbedtls/private/sha256.h>
+#include <mbedtls/base64.h>
+#include <psa/crypto.h>
+static inline int tc_crypto_aes_ecb(const uint8_t *key, int enc, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_ecb(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_aes_cbc(const uint8_t *key, int enc, size_t len, uint8_t *iv, const uint8_t *in, uint8_t *out) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  int rc = enc ? mbedtls_aes_setkey_enc(&ctx, key, 128) : mbedtls_aes_setkey_dec(&ctx, key, 128);
+  if (rc == 0) rc = mbedtls_aes_crypt_cbc(&ctx, enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, len, iv, in, out);
+  mbedtls_aes_free(&ctx); return rc;
+}
+static inline int tc_crypto_sha256(const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init(); size_t n = 0;
+  return psa_hash_compute(PSA_ALG_SHA_256, in, len, out, 32, &n) == PSA_SUCCESS ? 0 : -1;
+}
+static inline int tc_crypto_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init();
+  static const uint8_t zero = 0;        // PSA refuses an empty key; HMAC pads the key with zeros, so one zero byte == empty key
+  psa_key_attributes_t at = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&at, PSA_KEY_TYPE_HMAC); psa_set_key_usage_flags(&at, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&at, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  psa_key_id_t id = 0;
+  if (psa_import_key(&at, klen ? key : &zero, klen ? klen : 1, &id) != PSA_SUCCESS) return -1;
+  size_t n = 0;
+  psa_status_t st = psa_mac_compute(id, PSA_ALG_HMAC(PSA_ALG_SHA_256), in, len, out, 32, &n);
+  psa_destroy_key(id);
+  return st == PSA_SUCCESS ? 0 : -1;
+}
+static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
+  psa_crypto_init(); size_t n = 0;
+  return psa_hash_compute(PSA_ALG_MD5, in, len, out, 16, &n) == PSA_SUCCESS ? 0 : -1;
+}
+#endif
 // LwIP socket-option constants for tcpKeepalive() syscall (TCP_KEEPIDLE,
 // TCP_KEEPINTVL, TCP_KEEPCNT, SO_KEEPALIVE). lwip/sockets.h pulls in
 // setsockopt and the IPPROTO_*/SOL_SOCKET/SO_*/TCP_* macros transitively.
@@ -92,7 +158,7 @@ bool tc_current_is_spawn_worker();
 // preset macros TWAI_TIMING_CONFIG_*, twai_general_config_t, and the
 // twai_driver_install/_start/_stop/_receive/_transmit/_read_alerts API.
 // Gated on SOC_TWAI_SUPPORTED so non-CAN ESP32 variants compile clean.
-#if SOC_TWAI_SUPPORTED
+#if SOC_TWAI_SUPPORTED && !defined(CONFIG_IDF_TARGET_ESP32S31)   // S31: legacy twai_* not linked in the arduino libs
 #include "driver/twai.h"
 #endif
 #include "driver/rmt_tx.h"        // DMX512 TX via RMT (no UART consumed)
@@ -386,13 +452,13 @@ extern uint16_t tc_vm_stack_bytes;
 #include "xdrv_124_tinyc_espnow.h"   // ESP-NOW (USE_TINYC_ESPNOW): espnowBegin/Key/Peer/Send/Available/Recv/Rssi/End
 #include "xdrv_124_tinyc_pcnt.h"     // hardware pulse counter with glitch filter (USE_TINYC_PCNT, ESP32 PCNT): pcntBegin/Read/Clear/End
 
-#define TC_SYSCALL_ABI     35    // V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
+#define TC_SYSCALL_ABI     36    // V36: bleAdvRaw/bleAdvBusy (581-582). V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
 extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y, -1/-2=raw (SYS_TOUCH_GET); declared even on no-touch builds (call is guarded)
 // When bumping TC_RELEASE or TC_SYSCALL_ABI, add the entry to tasmota/tinyc/CHANGELOG.md
 // (and to its ABI table) -- the release text is taken from there. Keep these comments short.
 // The IDE banner takes TC_RELEASE automatically (idesrc/bundle.py fills
 // __TC_RELEASE__ in index.html) -- rebundle the IDE after a bump.
-#define TC_RELEASE         "1.6.86"     // release notes: tasmota/tinyc/CHANGELOG.md
+#define TC_RELEASE         "1.6.87"     // release notes: tasmota/tinyc/CHANGELOG.md
 
 // Default malloc() PSRAM limit on every PSRAM build (TinyCPsram). The framework
 // bakes CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL = 4096 into its heap: every malloc()
@@ -456,6 +522,23 @@ extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y
   #define TC_MEMCPY(dst, src, len) tc_memcpy_flash(dst, src, len)
 #else
   #define TC_MEMCPY(dst, src, len) memcpy(dst, src, len)
+#endif
+
+// TC_XTCB: programs stored in the plugin flash (module type xtcb) run straight from there.
+// ESP32: the loader maps the partition a second time as DATA, byte reads are fine.
+// ESP8266: the program sits in the iROM cache window, where only aligned 32-bit loads work
+// (a byte load is Exception 3), so it is only allowed together with USE_TINYC_FLASH_EXEC.
+#if defined(USE_BINPLUGINS) && (defined(ESP32) || (defined(ESP8266) && defined(USE_TINYC_FLASH_EXEC)))
+  #define TC_XTCB
+#endif
+// Largest program that may run from the plugin flash. On ESP8266 the RAM limit TC_MAX_PROGRAM
+// does not apply there (the body costs no RAM); 64 KB keeps pc and jump targets 16-bit.
+#ifndef TC_MAX_FLASH_PROGRAM
+  #if defined(ESP8266) && defined(USE_TINYC_FLASH_EXEC)
+    #define TC_MAX_FLASH_PROGRAM 65536
+  #else
+    #define TC_MAX_FLASH_PROGRAM TC_MAX_PROGRAM
+  #endif
 #endif
 
 // Callback support — covers all 14 TcCallbackId well-known callbacks plus
@@ -1490,6 +1573,8 @@ enum TcSyscall {
   SYS_PCNT_READ        = 578, // (unit)                        -> int           32 bit count
   SYS_PCNT_CLEAR       = 579, // (unit)                        -> int 1 ok / 0  count := 0
   SYS_PCNT_END         = 580, // (unit)                        -> int 1 ok / 0  stop and release the unit and its pins
+  SYS_BLE_ADV_RAW      = 581, // (addr6_ref, data_ref, len, ms) -> int 1     send ADV_NONCONN_IND from a random address for ms (0 = stop)
+  SYS_BLE_ADV_BUSY     = 582, // ()                            -> int 1 while the last bleAdvRaw is still on air
   SYS_WEB_REPO_PULLDOWN = 280, // (gref, label_c, json_url_c, index_key_c, dest_path_c) -> void — Scripter smlpd()-style remote JSON directory picker
   SYS_SML_APPLY_PINS    = 281, // (path_c, rx, tx, smlf) -> int — idempotent SML descriptor pin substitution (%0?rxpin%/%0?txpin%/%0?smlf%, leading 0 optional). Inserts "; <template>" comment line above each active line on first call; rebuilds active line from template on subsequent calls. Values are substituted verbatim (e.g. tx=-1 becomes the literal "-1" which SML accepts as "no tx pin"); the original placeholder text is preserved only in the template comment. Returns # subs done, 0 = no change, -1 = err.
   SYS_SML_SCRIPTER_LOAD = 282, // (path_c) -> int — extract >F/>S sections from descriptor, compile to bytecode, run on EverySecond/Every100ms ticks. Subset: lnv0..lnv9, +=/-=/*=//=/=, +-*/% < <= > >= == !=, switch/case/ends, if/endif, sml(m,0,baud), sml(m,1,"HEX"). Returns # sections compiled (0..2), -1 = err.
@@ -1919,6 +2004,7 @@ struct TcSlot {
   TcVM     vm;
   uint8_t *program;
   uint32_t program_size;
+  bool     program_in_flash;      // program points into the plugin partition (xtcb): read-only, NEVER freed
   bool     loaded;
   bool     torn_down;             // set true when TinyCStopVM finishes a teardown; makes a
                                   // redundant 2nd stop (the double-stop on a reload) a no-op,
@@ -2026,6 +2112,8 @@ struct TINYC {
   uint32_t instr_per_tick;
   bool     autorun;
   bool     show_info;             // show TinyC status rows on main web page
+  bool     to_flash;              // uploads go to the plugin flash (xtcb) instead of the file system (TinyCFlash, /tinyc.cfg _toflash); default off
+  bool     upload_to_flash;       // this upload: target chosen by the setting or by ?flash=0|1
   uint16_t psram_limit;           // malloc() PSRAM limit (TinyCPsram); TC_PSRAM_DEFAULT unless /tinyc.cfg says otherwise, 0 = framework default
   // Upload state (one upload at a time, shared)
   bool     upload_active;           // true during upload — pauses VM callbacks
@@ -2189,20 +2277,23 @@ static const char *tc_log_prefix(TcVM *vm, char *out, size_t osz) {
   if (!tc_log_name) return out;
   TcSlot *s = tc_slot_of_vm(vm);
   if (!s || !s->program || s->program_size < 44) return out;
+  // The program may live in the plugin flash (xtcb): read it through TC_READ_BYTE / TC_MEMCPY only.
   const uint8_t *p = s->program;
-  if ((((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]) != TC_MAGIC) return out;
-  uint16_t hsize = (p[20] << 8) | p[21];
+  #define PB(i) ((uint32_t)TC_READ_BYTE(&p[i]))
+  if (((PB(0) << 24) | (PB(1) << 16) | (PB(2) << 8) | PB(3)) != TC_MAGIC) return out;
+  uint16_t hsize = (PB(20) << 8) | PB(21);
   if (hsize <= 40 || hsize > s->program_size) return out;
   for (uint16_t i = 40; i + 2 <= hsize; ) {
-    uint8_t tag = p[i], len = p[i + 1];
+    uint8_t tag = PB(i), len = PB(i + 1);
     if (i + 2 + len > hsize) break;
     if (tag == 1 && len > 0) {
       size_t n = (len < osz - 4) ? len : osz - 4;            // room for "[", "] " and the NUL
-      out[0] = '['; memcpy(out + 1, p + i + 2, n); out[1 + n] = ']'; out[2 + n] = ' '; out[3 + n] = 0;
+      out[0] = '['; TC_MEMCPY(out + 1, p + i + 2, n); out[1 + n] = ']'; out[2 + n] = ' '; out[3 + n] = 0;
       break;
     }
     i += 2 + len;
   }
+  #undef PB
   return out;
 }
 
@@ -2324,6 +2415,22 @@ static void *tc_serial_owner[TC_MAX_SERIAL_PORTS] = {};          // the TcSlot t
 // abgelehnt, solange irgendein Port offen ist.
 static int16_t tc_serial_pins[TC_MAX_SERIAL_PORTS][2] = {{-1,-1},{-1,-1},{-1,-1}};
 
+#ifdef ESP32
+// pinMode(pin, 256 + flags): sets the electrical flags of the PAD and nothing else. The pin keeps whatever drives it (a UART TX, a PWM channel, a GPIO),
+// so this is the way to make a serial TX an OPEN-DRAIN output (1-wire servo bus, half-duplex UART with RX and TX tied together and one pull-up).
+// The value is the complete set: 256 = all three off, bit0 (1) = open drain, bit1 (2) = pull-up, bit2 (4) = pull-down.
+// Do NOT use pinMode(pin, OUTPUT_OPEN_DRAIN) (0x13) for this: the Arduino core re-claims the pin as a plain GPIO and detaches the UART.
+#include "soc/gpio_struct.h"
+#include "hal/gpio_ll.h"
+static void tc_pin_pad(int pin, int flags) {
+  if (pin < 0 || pin >= SOC_GPIO_PIN_COUNT) { return; }
+  if (flags & 1) { gpio_ll_od_enable(&GPIO, pin); } else { gpio_ll_od_disable(&GPIO, pin); }
+  if (flags & 2) { gpio_ll_pullup_en(&GPIO, pin); } else { gpio_ll_pullup_dis(&GPIO, pin); }
+  if (flags & 4) { gpio_ll_pulldown_en(&GPIO, pin); } else { gpio_ll_pulldown_dis(&GPIO, pin); }
+  AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: pad %d: open-drain %d pull-up %d pull-down %d"), pin, flags & 1, (flags >> 1) & 1, (flags >> 2) & 1);
+}
+#endif
+
 // Image store for dspLoadImage / dspPushImageRect (watchface backgrounds etc.)
 // Slots from imgCreate() additionally carry a RendererCanvas so that all
 // dsp* primitives can be temporarily retargeted to the slot's pixel buffer
@@ -2391,13 +2498,20 @@ static void tc_free_all_frames(TcVM *vm);
 static void tc_frame_cache_drain(TcVM *vm);
 
 // Helper: free a slot (caller must stop VM and free program first)
+// Release the program of a slot: heap copies are freed, a program that lives in plugin flash is only forgotten.
+static inline void tc_program_free(TcSlot *s) {
+  if (s->program && !s->program_in_flash) { free(s->program); }
+  s->program = nullptr;
+  s->program_in_flash = false;
+}
+
 static void tc_slot_free(TcSlot *s) {
   if (!s) return;
   // Frame locals and their reuse cache — the slot is going away, so anything
   // still parked has to go back to the heap or it is lost with the struct.
   tc_free_all_frames(&s->vm);
   tc_frame_cache_drain(&s->vm);
-  if (s->program) { free(s->program); s->program = nullptr; }
+  tc_program_free(s);
   if (s->vm.stack) { free(s->vm.stack); s->vm.stack = nullptr; s->vm.stack_size = 0; }
   if (s->vm.globals) { free(s->vm.globals); s->vm.globals = nullptr; s->vm.globals_size = 0; }
   if (s->vm.constants) { free(s->vm.constants); s->vm.constants = nullptr; s->vm.const_capacity = 0; }
@@ -5381,6 +5495,10 @@ static void tc_serial_close(int h) {
     }
     delete tc_serial_ports[h];
     tc_serial_ports[h] = nullptr;
+#ifdef ESP32
+    // a script may have made the TX pad open-drain with pinMode(tx, 257): give the pin back as it was
+    if (tc_serial_pins[h][1] >= 0) { tc_pin_pad(tc_serial_pins[h][1], 0); }
+#endif
     tc_serial_pins[h][0] = -1;
     tc_serial_pins[h][1] = -1;
     AddLog(LOG_LEVEL_INFO, PSTR("TCC: serial port %d closed"), h);
@@ -7421,6 +7539,8 @@ int  tc_ble_spp_available(void);                         // queued notify bytes
 int  tc_ble_spp_read(uint8_t *out, int max);             // drain the ring
 int  tc_ble_spp_write(const char *chruuid, const uint8_t *buf, int len);  // write, keep the link up
 void tc_ble_spp_close(void);
+int  tc_ble_adv_raw(const uint8_t *addr_msb, const uint8_t *data, int len, int ms);  // raw ADV_NONCONN_IND
+int  tc_ble_adv_busy(void);
 int  tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max);  // one-shot: list services+chars
 // GATT server (peripheral) bridge — defined in xdrv_79_tinyc_ble_glue.ino. NimBLE server build +
 // notify run on the main task (tc_ble_srv_loop); these only set request flags / copy buffers.
@@ -7759,6 +7879,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_PIN_MODE:
       b = TC_POP(vm); a = TC_POP(vm);
       TC_CHECK_PIN(vm, a);
+#ifdef ESP32
+      if (b >= 256) { tc_pin_pad(a, b); break; }   // pad flags only, the pin keeps its function (UART, PWM, ...)
+#endif
       pinMode(a, b);
       AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: pinMode(%d, %d)"), a, b);
       break;
@@ -17735,7 +17858,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       }
       // Validate the locked spike signature.
       if (r->argc != 2 ||
-          r->arg_types[0] != TC_ARG_BUF ||
+          (r->arg_types[0] != TC_ARG_BUF && r->arg_types[0] != TC_ARG_BUF_RW) ||
           r->arg_types[1] != TC_ARG_INT ||
           r->ret_type != TC_RET_INT) {
         TC_PUSH(vm, -2);
@@ -17763,6 +17886,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       // Cast to the (BUF, INT) -> INT shape and invoke.
       typedef int (*tc_blib_buf_int_fn)(uint8_t *, int);
       int32_t result = ((tc_blib_buf_int_fn)r->fn)(call_buf, (int)len);
+      if (r->arg_types[0] == TC_ARG_BUF_RW && buf_base) {          // result buffer: hand the bytes back to the script
+        for (int32_t k = 0; k < len; k++) buf_base[k] = call_buf[k];
+      }
       if (call_buf != stack_buf) free(call_buf);
       TC_PUSH(vm, result);
       break;
@@ -17810,7 +17936,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     // ESP32-only with TWAI peripheral. ESP8266 + ESP32 variants without
     // TWAI return 0/-1 cleanly so scripts that conditionally use CAN
     // don't crash the VM.
-#if defined(ESP32) && SOC_TWAI_SUPPORTED
+#if defined(ESP32) && SOC_TWAI_SUPPORTED && !defined(CONFIG_IDF_TARGET_ESP32S31)
     case SYS_TWAI_BEGIN: {  // (rx_pin, tx_pin, bitrate_kbps, mode) -> int 1=ok 0=err
       int32_t mode    = TC_POP(vm);
       int32_t bitrate = TC_POP(vm);
@@ -18149,6 +18275,24 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       TC_PUSH(vm, tc_ble_spp_write(uuid, tmp, n));
       break;
     }
+    case SYS_BLE_ADV_RAW: {              // bleAdvRaw(addr6, data, len, ms) -> 1; ms 0 = stop
+      int32_t ms   = TC_POP(vm);
+      int32_t n    = TC_POP(vm);
+      int32_t dref = TC_POP(vm);
+      int32_t aref = TC_POP(vm);
+      uint8_t atmp[6], dtmp[31];
+      int32_t alen = 0, dlen = 0;
+      uint8_t *a = tc_ref_bytes(vm, aref, 6, atmp, sizeof(atmp), &alen);
+      uint8_t *d = tc_ref_bytes(vm, dref, n, dtmp, sizeof(dtmp), &dlen);
+      if (!a || alen < 6 || (ms > 0 && (!d || dlen <= 0))) { TC_PUSH(vm, 0); break; }
+      if (dlen > 31) { dlen = 31; }
+      TC_PUSH(vm, tc_ble_adv_raw(a, d, dlen, ms));
+      break;
+    }
+    case SYS_BLE_ADV_BUSY: {             // bleAdvBusy() -> 1 while on air
+      TC_PUSH(vm, tc_ble_adv_busy());
+      break;
+    }
     case SYS_BLE_SPP_CLOSE: {            // bleSppClose() -> 1
       tc_ble_spp_close();
       TC_PUSH(vm, 1);
@@ -18260,6 +18404,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_BLE_SPP_READ:    TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SPP_WRITE:   TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SPP_CLOSE:   TC_PUSH(vm, 1); break;
+    case SYS_BLE_ADV_RAW:     TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
+    case SYS_BLE_ADV_BUSY:    TC_PUSH(vm, 0); break;
     case SYS_BLE_GATT_DUMP:   TC_POP(vm); TC_POP(vm); TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SRV_INIT:    TC_POP(vm); TC_PUSH(vm, 0); break;
     case SYS_BLE_SRV_SERVICE: TC_POP(vm); TC_PUSH(vm, 0); break;
@@ -19345,16 +19491,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!kp || !dp || klen < 16 || dlen < 16) {
         TC_PUSH(vm, 0); break;
       }
-      mbedtls_aes_context ctx;
-      mbedtls_aes_init(&ctx);
-      int rc = enc_flag ? mbedtls_aes_setkey_enc(&ctx, kp, 128)
-                        : mbedtls_aes_setkey_dec(&ctx, kp, 128);
-      if (rc == 0) {
-        rc = mbedtls_aes_crypt_ecb(&ctx,
-              enc_flag ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
-              dp, out);
-      }
-      mbedtls_aes_free(&ctx);
+      int rc = tc_crypto_aes_ecb(kp, enc_flag, dp, out);
       if (rc == 0) {
         tc_ref_put_bytes(vm, data_ref, out, 16);
         TC_PUSH(vm, 1);
@@ -19404,16 +19541,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!kp || !ivp || !bufp || klen < 16 || ivlen < 16 || dlen < len) {
         free(buf); TC_PUSH(vm, 0); break;
       }
-      mbedtls_aes_context ctx;
-      mbedtls_aes_init(&ctx);
-      int rc = enc_flag ? mbedtls_aes_setkey_enc(&ctx, kp, 128)
-                        : mbedtls_aes_setkey_dec(&ctx, kp, 128);
-      if (rc == 0) {
-        rc = mbedtls_aes_crypt_cbc(&ctx,
-              enc_flag ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
-              len, ivp, bufp, bufp);
-      }
-      mbedtls_aes_free(&ctx);
+      int rc = tc_crypto_aes_cbc(kp, enc_flag, len, ivp, bufp, bufp);
       if (rc == 0) {
         tc_ref_put_bytes(vm, data_ref, bufp, len);
         tc_ref_put_bytes(vm, iv_ref,   ivp,  16);   // updated IV
@@ -19458,8 +19586,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t *kp = tc_ref_bytes(vm, key_ref,  klen, kbuf, klen, &kn);
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (!kp || (dlen > 0 && !dp)) { free(kbuf); free(dbuf); TC_PUSH(vm, 0); break; }
-      const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-      int rc = mbedtls_md_hmac(info, kp, klen, dp, dlen, out);
+      int rc = tc_crypto_hmac_sha256(kp, klen, dp, dlen, out);
       free(kbuf); free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 32);
@@ -19495,7 +19622,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (dlen > 0 && !dp) { free(dbuf); TC_PUSH(vm, 0); break; }
       // mbedtls_sha256(buf, len, out, is_sha224=0) — return 0 on success.
-      int rc = mbedtls_sha256(dp, dlen, out, 0);
+      int rc = tc_crypto_sha256(dp, dlen, out);
       free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 32);
@@ -19521,8 +19648,6 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           dlen > 4096) {
         TC_PUSH(vm, 0); break;
       }
-      const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
-      if (!info) { TC_PUSH(vm, 0); break; }   // MD5 not compiled into mbedtls
       // data accepts char[] OR byte[]; the digest goes back via put_bytes.
       uint8_t *dbuf = (uint8_t*)special_malloc(dlen > 0 ? dlen : 1);
       uint8_t out[16];
@@ -19530,7 +19655,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t dn = 0;
       uint8_t *dp = tc_ref_bytes(vm, data_ref, dlen, dbuf, dlen > 0 ? dlen : 1, &dn);
       if (dlen > 0 && !dp) { free(dbuf); TC_PUSH(vm, 0); break; }
-      int rc = mbedtls_md(info, dp, dlen, out);
+      int rc = tc_crypto_md5(dp, dlen, out);
       free(dbuf);
       if (rc == 0) {
         tc_ref_put_bytes(vm, out_ref, out, 16);
