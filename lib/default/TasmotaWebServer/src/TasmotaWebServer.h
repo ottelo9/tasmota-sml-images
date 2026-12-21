@@ -109,15 +109,25 @@ public:
 // polls (Jackery Homepower 2000 Ultra and friends). Yielding at the first
 // knock would tear that socket down between every pair of polls as soon as a
 // browser sits on the Tasmota UI, which is legal HTTP but hands a reconnect to
-// exactly the firmware that dislikes them. One second protects a tight
+// exactly the firmware that dislikes them. A short pause protects a tight
 // request/response conversation while capping how long the browser waits.
 // Closing a persistent connection between two requests is explicitly allowed
 // by HTTP/1.1; a well-behaved client reconnects.
+//
+// ⚠️ 200 ms, not 1000 ms (changed 2026-12-15): a Solakon ONE in EcoTracker
+// mode asks /v1/json over its kept-alive connection so often that the pause
+// between two requests almost never reaches one second -- with 1000 ms the
+// idle bound never tripped and the browser stayed out (ottelo9/tasmota-sml-images
+// #77; one drop in the log). With 200 ms the web UI came back and the release
+// ran continuously (other=24 -> 57 in 5 minutes, measured on the device). The
+// storage systems this protects poll every 1-9 s, so they are unaffected: their
+// connection has been idle for far more than 200 ms whenever a browser knocks.
+// A peer that polls with pauses below 200 ms would still lock the browser out.
 #ifndef TC_KEEPALIVE_MAX_IDLE
 #define TC_KEEPALIVE_MAX_IDLE 30000
 #endif
 #ifndef TC_KEEPALIVE_YIELD_AFTER
-#define TC_KEEPALIVE_YIELD_AFTER 1000
+#define TC_KEEPALIVE_YIELD_AFTER 200
 #endif
 
 class TasmotaWebServer : public WebServer

@@ -112,7 +112,21 @@ FS *dfsp;
 // USB flash drive (FAT) mounted as /usb by xdrv_99_usb_host; nullptr while none is mounted
 FS *usbfsp = nullptr;
 FS *usb2fsp = nullptr;   // second USB drive (card reader next to a stick), mount point /usb2
+FS *usb3fsp = nullptr;   // third USB drive, mount point /usb3 (S31)
 #include "esp_vfs_fat.h"
+#if CONFIG_IDF_TARGET_ESP32S31
+bool UsbS31Present(uint32_t i);      // xdrv_98: drive i is attached (mounted or not)
+void UsbS31Request(uint32_t i);      // xdrv_98: mount drive i (one USB drive at a time)
+#endif
+// drive n (0..2 = /usb, /usb2, /usb3) is mounted or, on the S31, at least attached
+static bool UfsUsbAvail(uint32_t n) {
+  if ((0 == n) ? usbfsp : ((1 == n) ? usb2fsp : usb3fsp)) { return true; }
+#if CONFIG_IDF_TARGET_ESP32S31
+  return UsbS31Present(n);
+#else
+  return false;
+#endif
+}
 #endif  // USE_USB_HOST_MSC
 
 char ufs_path[UFS_FILENAME_SIZE];
@@ -405,6 +419,11 @@ uint32_t UfsInfo(uint32_t sel, uint32_t type) {
     if (usb2fsp && (ESP_OK == esp_vfs_fat_info("/usb2", &total, &freeb))) { result = sel ? freeb : total; }
     return result / 1024;
   }
+  if (4 == type) {                                          // 4 = third USB drive (/usb3)
+    uint64_t total = 0, freeb = 0;
+    if (usb3fsp && (ESP_OK == esp_vfs_fat_info("/usb3", &total, &freeb))) { result = sel ? freeb : total; }
+    return result / 1024;
+  }
 #endif  // USE_USB_HOST_MSC
   FS *ifsp = ufsp;
   uint8_t itype = ufs_type;
@@ -490,7 +509,7 @@ uint32_t UfsInfo(uint32_t sel, uint32_t type) {
 
 // which file system the file manager shows: 0 = the active one (SD), 1 = flash, 2 = USB flash drive
 uint32_t UfsDirInfoType(void) {
-  return (ufs_dir == 4) ? 3 : ((ufs_dir == 3) ? 2 : ((ufs_dir == 2) ? 1 : 0));
+  return (ufs_dir == 5) ? 4 : ((ufs_dir == 4) ? 3 : ((ufs_dir == 3) ? 2 : ((ufs_dir == 2) ? 1 : 0)));
 }
 
 uint32_t UfsSize(void) {
@@ -1177,6 +1196,7 @@ void UFSRename(void) {
 #ifdef USE_USB_HOST_MSC
       else if (!strncmp_P(ro, PSTR("/usb/"), 5) && !strncmp_P(rn, PSTR("/usb/"), 5))   { rfs = usbfsp; ro += 4; rn += 4; }
       else if (!strncmp_P(ro, PSTR("/usb2/"), 6) && !strncmp_P(rn, PSTR("/usb2/"), 6)) { rfs = usb2fsp; ro += 5; rn += 5; }
+      else if (!strncmp_P(ro, PSTR("/usb3/"), 6) && !strncmp_P(rn, PSTR("/usb3/"), 6)) { rfs = usb3fsp; ro += 5; rn += 5; }
 #endif  // USE_USB_HOST_MSC
       if (rfs) {
         result = rfs->rename(ro, rn);
@@ -1207,6 +1227,7 @@ void UFSMkdir(void) {
 #ifdef USE_USB_HOST_MSC
     else if (!strncmp_P(p, PSTR("/usb/"), 5))  { fsp = usbfsp; p += 4; }
     else if (!strncmp_P(p, PSTR("/usb2/"), 6)) { fsp = usb2fsp; p += 5; }
+    else if (!strncmp_P(p, PSTR("/usb3/"), 6)) { fsp = usb3fsp; p += 5; }
 #endif  // USE_USB_HOST_MSC
     bool result = false;
     if (fsp) {
@@ -1568,7 +1589,7 @@ const char UFS_FORM_FILE_UPG[] PROGMEM =
   "if(f.size>%d){var d=(location.search.match(/dir=(\\d+)/)||[])[1]||'%d';"
   // 10.12.2026: the prefix follows the view: 2 flash, 3 USB, 4 USB2, else the active file system. Before, only flash had one, so a
   // big upload made in the USB view was written to the SD card / flash instead of the stick. The page's own dir is the default.
-  "var p=(d=='2'?'/ffs/':(d=='3'?'/usb/':(d=='4'?'/usb2/':'/')))+f.name;"
+  "var p=(d=='2'?'/ffs/':(d=='3'?'/usb/':(d=='4'?'/usb2/':(d=='5'?'/usb3/':'/'))))+f.name;"
   "eb('f2').innerHTML='uploading '+(f.size>>10)+' kB via :83 ...';"
   // 16.11.2026 (Andreas): with a web password set, port 83 wants the upload token (TinyC /tc_api?cmd=ultok, needs the login)
   "fetch('/tc_api?cmd=ultok').then(r=>r.json()).catch(()=>({})).then(j=>"
@@ -1715,8 +1736,25 @@ void UfsDirectory(void) {
   }
 
 #ifdef USE_USB_HOST_MSC
-  if (ufs_dir == 3 && !usbfsp) { ufs_dir = 2; }              // the stick was pulled
-  if (ufs_dir == 4 && !usb2fsp) { ufs_dir = 2; }
+  if (ufs_dir >= 3 && ufs_dir <= 5) {
+    uint32_t n = ufs_dir - 3;
+    FS *mp = (0 == n) ? usbfsp : ((1 == n) ? usb2fsp : usb3fsp);
+    if (!mp) {
+#if CONFIG_IDF_TARGET_ESP32S31
+      if (UsbS31Present(n)) {                                // attached, not mounted: mount it (another USB drive is unmounted), reload in 3 s
+        UsbS31Request(n);
+        WSContentStart_P(PSTR(D_MANAGE_FILE_SYSTEM));
+        WSContentSend_P(PSTR("setTimeout(function(){location.reload();},3000);"));   // WSContentStart_P leaves us inside the head <script>: plain JS, no tags
+        WSContentSendStyle();
+        WSContentSend_P(PSTR("<div style='text-align:center'><p>USB %d ...</p></div>"), n + 1);
+        WSContentSpaceButton(BUTTON_MANAGEMENT);
+        WSContentStop();
+        return;
+      }
+#endif
+      ufs_dir = 2;                                           // the drive was pulled
+    }
+  }
 #endif  // USE_USB_HOST_MSC
 
   if ((ufs_dir == 1 || ufs_dir == 2) && (ufsp == ffsp)) { ufs_dir = 0; }   // one file system only: "SD" and "Flash" are the same thing
@@ -1728,6 +1766,8 @@ void UfsDirectory(void) {
     dfsp = usbfsp;
   } else if (ufs_dir == 4) {
     dfsp = usb2fsp;
+  } else if (ufs_dir == 5) {
+    dfsp = usb3fsp;
 #endif  // USE_USB_HOST_MSC
   } else {
     if (ffsp) {
@@ -1773,29 +1813,34 @@ void UfsDirectory(void) {
   dtostrfd((float)UfsInfo(1, UfsDirInfoType()) / 1000, 3, fs);
   WSContentSend_PD(UFS_FORM_FILE_UPGc, WebColor(COL_TEXT), ts, fs);
 
-  // The SD/Flash switch needs two different file systems. Without an SD card ufsp IS ffsp: both links led to the same flash
-  // listing, and the view named "SDCard" showed flash files (S31 board without a card, 10.12.2026).
-  if (ufs_dir && (ufs_dir != 3) && (ufs_dir != 4) && ufsp && ffsp && (ufsp != ffsp)) {
-    WSContentSend_P(UFS_FORM_FILE_UPGc1, (ufs_dir == 1)?2:1, (ufs_dir == 1)?PSTR("SDCard"):PSTR("FlashFS"));
-  }
+  WSContentSend_P(UFS_FORM_FILE_UPGc2);
+
+  // 13.12.2026: source switch = all available file systems side by side, the active one highlighted (was: one link to "the other"
+  // one plus bracketed names). Flash is shown even when it is the only one, the row only when there is a choice (>= 2 sources).
+  // ufs_dir: 0/2 flash (0 = default without SD card), 1 SD card, 3 USB, 4 USB2.
+  {
+    struct { uint8_t id; const char *name; } src[5];
+    uint32_t n = 0;
+    uint32_t cur = (0 == ufs_dir) ? 2 : ufs_dir;
+    src[n].id = 2; src[n++].name = PSTR("FlashFS");
+    if (ufsp && ffsp && (ufsp != ffsp)) { src[n].id = 1; src[n++].name = PSTR("SDCard"); }
 #ifdef USE_USB_HOST_MSC
-  if (usbfsp || usb2fsp) {                                    // links between the file systems while a USB drive is mounted
-    if (ufs_dir >= 3) {
-      WSContentSend_P(UFS_FORM_FILE_UPGc1, 2, PSTR("FlashFS"));
-      if (ufsp != ffsp) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 1, PSTR("SDCard")); }
-      if (usbfsp && usb2fsp) {
-        if (ufs_dir == 3) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 4, PSTR("USB2")); WSContentSend_P(PSTR(" &nbsp;&nbsp;[USB]")); }
-        else              { WSContentSend_P(UFS_FORM_FILE_UPGc1, 3, PSTR("USB")); WSContentSend_P(PSTR(" &nbsp;&nbsp;[USB2]")); }
-      } else {
-        WSContentSend_P(PSTR(" &nbsp;&nbsp;[%s]"), (ufs_dir == 3) ? PSTR("USB") : PSTR("USB2"));
+    if (UfsUsbAvail(0)) { src[n].id = 3; src[n++].name = PSTR("USB"); }
+    if (UfsUsbAvail(1)) { src[n].id = 4; src[n++].name = PSTR("USB2"); }
+    if (UfsUsbAvail(2)) { src[n].id = 5; src[n++].name = PSTR("USB3"); }
+#endif  // USE_USB_HOST_MSC
+    if (n > 1) {
+      WSContentSend_P(PSTR("<div style='display:flex;gap:4px;margin:6px 0;'>"));
+      for (uint32_t i = 0; i < n; i++) {
+        bool act = (src[i].id == cur);
+        WSContentSend_P(PSTR("<a href='/ufsd?dir=%d' style='flex:1;text-align:center;text-decoration:none;padding:6px 2px;"
+                             "border-radius:4px;border:1px solid #%06x;background:#%06x;color:#%06x;%s'>%s</a>"),
+                        src[i].id, WebColor(COL_BUTTON), act ? WebColor(COL_BUTTON) : WebColor(COL_FORM),
+                        act ? WebColor(COL_BUTTON_TEXT) : WebColor(COL_TEXT), act ? PSTR("font-weight:bold;") : PSTR(""), src[i].name);
       }
-    } else {
-      if (usbfsp)  { WSContentSend_P(UFS_FORM_FILE_UPGc1, 3, PSTR("USB")); }
-      if (usb2fsp) { WSContentSend_P(UFS_FORM_FILE_UPGc1, 4, PSTR("USB2")); }
+      WSContentSend_P(PSTR("</div>"));
     }
   }
-#endif  // USE_USB_HOST_MSC
-  WSContentSend_P(UFS_FORM_FILE_UPGc2);
 
 #ifdef USE_TINYC
   // Inject the upload-redirect threshold live: core-count base, floored to 64 KB

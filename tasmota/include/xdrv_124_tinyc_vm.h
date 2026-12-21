@@ -260,12 +260,14 @@ extern FS *ufsp;
 #ifdef USE_USB_HOST_MSC
 extern FS *usbfsp;   // USB flash drive mounted by xdrv_99_usb_host, nullptr while none is mounted
 extern FS *usb2fsp;  // second USB drive (/usb2), nullptr while none is mounted
+extern FS *usb3fsp;  // third USB drive (/usb3, ESP32-S31 behind a hub)
 #endif
 // Resolve filesystem from path prefix (like Scripter's script_file_path):
 //   /ffs/xxx  → flash (ffsp), strip prefix
 //   /sdfs/xxx → SD card (ufsp), strip prefix
 //   /usb/xxx  → USB flash drive (usbfsp), strip prefix (nullptr when no stick is mounted)
 //   /usb2/xxx → second USB drive (usb2fsp), strip prefix
+//   /usb3/xxx → third USB drive (usb3fsp), strip prefix
 //   default   → ufsp (SD preferred), ensure leading /
 static FS *tc_file_path(char *path) {
 #ifdef USE_USB_HOST_MSC
@@ -276,6 +278,10 @@ static FS *tc_file_path(char *path) {
   if (!strncmp_P(path, PSTR("/usb2/"), 6)) {
     memmove(path, path + 5, strlen(path) - 4);
     return usb2fsp;
+  }
+  if (!strncmp_P(path, PSTR("/usb3/"), 6)) {
+    memmove(path, path + 5, strlen(path) - 4);
+    return usb3fsp;
   }
 #endif
   if (!strncmp_P(path, PSTR("/ffs/"), 5)) {
@@ -458,7 +464,7 @@ extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y
 // (and to its ABI table) -- the release text is taken from there. Keep these comments short.
 // The IDE banner takes TC_RELEASE automatically (idesrc/bundle.py fills
 // __TC_RELEASE__ in index.html) -- rebundle the IDE after a bump.
-#define TC_RELEASE         "1.6.87"     // release notes: tasmota/tinyc/CHANGELOG.md
+#define TC_RELEASE         "1.6.90"     // release notes: tasmota/tinyc/CHANGELOG.md
 
 // Default malloc() PSRAM limit on every PSRAM build (TinyCPsram). The framework
 // bakes CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL = 4096 into its heap: every malloc()
@@ -2216,11 +2222,11 @@ struct TINYC {
   char     deferred_cmd[256];
   volatile bool deferred_pending;
   uint32_t deferred_since;         // millis() when queued — starvation-timeout fallback (see TC_DEFER_MAX_WAIT_MS)
+#ifndef TC_DLPORT
+#define TC_DLPORT 82               // also needed on ESP8266 (tc_ide_referer_ok)
+#endif
 #ifdef ESP32
   // Port 82 download server — background task for large file serving
-#ifndef TC_DLPORT
-#define TC_DLPORT 82
-#endif
   ESP8266WebServer *dl_server;       // download server on port TC_DLPORT
   volatile bool     dl_busy;         // download task is running
 #endif
@@ -3506,6 +3512,10 @@ static err_t tc_pcb_census_run(struct tcpip_api_call_data *c) {
   return ERR_OK;
 }
 static void tc_pcb_census(uint8_t *active, uint8_t *tw) {
+  *active = 0; *tw = 0;
+  // With WiFi switched off (Wifi 0) and no Ethernet, no netif was ever started and lwIP's tcpip thread does not exist: tcpip_api_call() then
+  // posts to a NULL mailbox (sys_mbox_post, LoadProhibited, EXCVADDR 0) and the device resets about 7 s after every boot (17.12.2026, S3 test board).
+  if (TasmotaGlobal.global_state.network_down) return;
   struct tc_pcb_census_t s;
   tcpip_api_call(tc_pcb_census_run, &s.ncall);
   *active = s.active; *tw = s.tw;
@@ -8129,9 +8139,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t found = vm->ow_bus->search(addr);
       if (found) {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: owSearch found fam=0x%02X"), addr[0]);
-        for (int i = 0; i < 8; i++) {
-          buf_ptr[i] = (int32_t)addr[i];
-        }
+        tc_ref_put_bytes(vm, a, addr, 8);   // byte[]-aware, clamped to the buffer (was unchecked)
       } else {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: owSearch done (no more)"));
       }
@@ -9160,10 +9168,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         if (id == SYS_USB_READ) {
           uint16_t got = TcUsbPull(tmp, (uint16_t)teil);
           if (!got) { break; }                        // nichts mehr da — NICHT warten
-          for (uint16_t i = 0; i < got; i++) { buf[gesamt + i] = (int32_t)tmp[i]; }
+          for (uint16_t i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), gesamt + i, (int32_t)tmp[i]); }
           gesamt += got;
         } else {
-          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(buf[gesamt + i] & 0xFF); }
+          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), gesamt + i) & 0xFF); }
           if (TcUsbWrite(tmp, (uint16_t)teil) < 0) { gesamt = -1; break; }
           gesamt += teil;
         }
@@ -9242,10 +9250,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         if (id == SYS_SPP_READ) {
           uint16_t got = TcSppPull(tmp, (uint16_t)teil);
           if (!got) { break; }                       // nothing left -- do NOT wait
-          for (uint16_t i = 0; i < got; i++) { buf[gesamt + i] = (int32_t)tmp[i]; }
+          for (uint16_t i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), gesamt + i, (int32_t)tmp[i]); }
           gesamt += got;
         } else {
-          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(buf[gesamt + i] & 0xFF); }
+          for (int32_t i = 0; i < teil; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), gesamt + i) & 0xFF); }
           if (TcSppWrite(tmp, (uint16_t)teil) < 0) { gesamt = -1; break; }
           gesamt += teil;
         }
@@ -9572,19 +9580,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       free(fbuf);
 
       // Write timestamps to output buffers
-      int32_t *dst_min = tc_resolve_ref(vm, min_ref);
-      int32_t min_max = tc_ref_maxlen(vm, min_ref);
-      int32_t len = strlen(first_ts);
-      if (len >= min_max) len = min_max - 1;
-      for (int i = 0; i < len; i++) dst_min[i] = (int32_t)(uint8_t)first_ts[i];
-      dst_min[len] = 0;
+      tc_cstr_to_ref(vm, min_ref, first_ts);   // byte[]-aware and null-safe
 
-      int32_t *dst_max = tc_resolve_ref(vm, max_ref);
-      int32_t max_max = tc_ref_maxlen(vm, max_ref);
-      len = strlen(last_ts);
-      if (len >= max_max) len = max_max - 1;
-      for (int i = 0; i < len; i++) dst_max[i] = (int32_t)(uint8_t)last_ts[i];
-      dst_max[len] = 0;
+      tc_cstr_to_ref(vm, max_ref, last_ts);
 
       TC_PUSH(vm, rows);
 #else
@@ -10928,13 +10926,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           if (Tinyc->udp_port_open) {
             String ip = Tinyc->udp_port.remoteIP().toString();
             int32_t *buf = tc_resolve_ref(vm, buf_ref);
-            int32_t maxLen = tc_ref_maxlen(vm, buf_ref);
             if (buf) {
-              int n = ip.length();
-              if (n > maxLen - 1) n = maxLen - 1;
-              for (int i = 0; i < n; i++) buf[i] = (int32_t)(uint8_t)ip[i];
-              buf[n] = 0;
-              result = n;
+              result = tc_cstr_to_ref(vm, buf_ref, ip.c_str());   // byte[]-aware (Andreas 14.12.2026)
             }
           }
           TC_PUSH(vm, result);
@@ -11346,14 +11339,13 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (arr && maxLen > 0) {
         char tmpbuf[TC_RESPONSE_MAX];
         int32_t cap = TC_RESPONSE_MAX - 1;
-        int32_t n = (maxLen < cap) ? maxLen : cap;
-        int32_t i;
-        for (i = 0; i < n && arr[i]; i++) { tmpbuf[i] = (char)(arr[i] & 0xFF); }
-        tmpbuf[i] = '\0';
+        // byte[]-aware (Andreas 14.12.2026): the old loop stepped in int32 slots and so
+        // printed only every 4th char of a packed byte[]. tc_ref_to_cstr reads either kind.
+        int32_t i = tc_ref_to_cstr(vm, a, tmpbuf, TC_RESPONSE_MAX);
         // Don't fail silently: if we stopped because the cap was hit
         // (not a NUL), the JSON is truncated → Tasmota shows empty {}.
         // Same anti-pattern as the 1.6.6 shareSet* cap log.
-        if (i == cap && arr[i]) {
+        if (i == cap && i < maxLen && tc_chr_get(arr, tc_ref_is_bytes(a), i)) {
           AddLog(LOG_LEVEL_INFO,
                  PSTR("TCC: responseCmnd output truncated at %d chars "
                       "(raise TC_RESPONSE_MAX in user_config_override.h)"),
@@ -11396,7 +11388,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_UBUF(tmpbuf, 256);
         bool err = I2cReadBuffer0((uint8_t)a, tmpbuf, (uint16_t)len, (uint8_t)bus);
         if (!err) {  // I2cReadBuffer0 returns 0=OK, 1=Error
-          for (int32_t i = 0; i < len; i++) { arr[i] = (int32_t)tmpbuf[i]; }
+          tc_ref_put_bytes(vm, buf_ref, tmpbuf, len);   // byte[] packs, int32 expands (as i2cReadBuf)
           TC_PUSH(vm, 1);
         } else {
           TC_PUSH(vm, 0);
@@ -11772,6 +11764,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!arr || len <= 0) { TC_PUSH(vm, 0); break; }
       if (len > maxLen) len = maxLen;
       if (mode < 1 || mode > 4) mode = 1;
+      // byte[]-aware (Andreas 14.12.2026): one element is one byte. 16/24-bit values do not
+      // fit a byte[], so those modes are refused instead of silently cutting the result.
+      const bool arr_ib = tc_ref_is_bytes(buf_ref);
+      if (arr_ib && (mode == 2 || mode == 3)) { TC_PUSH(vm, 0); break; }
 
       // Resolve CS pin (1-based index, 0 = no CS)
       int8_t cs_pin = -1;
@@ -11790,7 +11786,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         spi->spip->beginTransaction(spi->settings);
         for (int32_t cnt = 0; cnt < len; cnt++) {
           uint32_t out = 0;
-          uint32_t val = (uint32_t)arr[cnt];
+          uint32_t val = (uint32_t)tc_chr_get(arr, arr_ib, cnt);
           if (mode == 1) {
             out = spi->spip->transfer((uint8_t)val);
           } else if (mode == 2) {
@@ -11805,14 +11801,14 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
             out = spi->spip->transfer((uint8_t)val);
             if (cs_pin >= 0) digitalWrite(cs_pin, HIGH);
           }
-          arr[cnt] = (int32_t)out;
+          tc_chr_put(arr, arr_ib, cnt, (int32_t)out);
         }
         spi->spip->endTransaction();
       } else if (spi->sclk >= 0) {
         // ── Bitbang SPI transfer ──
         for (int32_t cnt = 0; cnt < len; cnt++) {
           uint32_t out = 0;
-          uint32_t val = (uint32_t)arr[cnt];
+          uint32_t val = (uint32_t)tc_chr_get(arr, arr_ib, cnt);
           int nbits;
           if (mode == 4) {
             nbits = 8;
@@ -11833,7 +11829,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
             }
             bit >>= 1;
           }
-          arr[cnt] = (int32_t)out;
+          tc_chr_put(arr, arr_ib, cnt, (int32_t)out);
           if (mode == 4 && cs_pin >= 0) {
             digitalWrite(cs_pin, HIGH);
           }
@@ -11889,7 +11885,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         case 0: val = TasmotaGlobal.global_state.network_down ? 0 : 1; break;
         case 1: val = TasmotaGlobal.global_state.mqtt_down ? 0 : 1; break;
         case 2: val = (int32_t)Settings->tele_period; break;
-        case 3: val = (int32_t)(millis() / 1000); break;
+        // TasmotaGlobal.uptime is a real seconds counter; millis()/1000 wraps to 0 after 49.7 days
+        // (2^32 ms) and breaks every `tasm_uptime - last < limit` check in scripts (issue #148).
+        case 3: val = (int32_t)TasmotaGlobal.uptime; break;
         case 4: val = (int32_t)ESP_getFreeHeap(); break;
         case 5: val = (int32_t)TasmotaGlobal.power; break;
         case 6:
@@ -17755,6 +17753,16 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_PUSH(vm, -3);
         break;
       }
+      // byte[]-aware (Andreas 14.12.2026): in a packed byte[] the capacity is counted in
+      // BYTES and one byte is one element. The reply is clamped to the buffer (it never
+      // was, not even for char[]) and a request longer than its buffer is refused.
+      const bool resp_ib = tc_ref_is_bytes(resp_ref);
+      const bool req_ib  = tc_ref_is_bytes(req_ref);
+      { int32_t rcap = tc_ref_maxlen(vm, resp_ref); if (resp_max > rcap) resp_max = rcap; }
+      if (resp_max <= 0 || (req_len > 0 && req_len > tc_ref_maxlen(vm, req_ref))) {
+        TC_PUSH(vm, -3);
+        break;
+      }
 
       // Marshal req char[] (1 byte per int32 slot) into a contiguous
       // wire buffer; small writes go on the stack, larger ones (>256 B
@@ -17769,7 +17777,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           break;
         }
         for (int32_t i = 0; i < req_len; i++) {
-          write_buf[i] = (uint8_t)(req_base[i] & 0xFF);
+          write_buf[i] = (uint8_t)(tc_chr_get(req_base, req_ib, i) & 0xFF);
         }
         size_t wrote = _oc->write(write_buf, (size_t)req_len);
         if (write_buf != stack_buf) free(write_buf);
@@ -17804,7 +17812,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           int to_read = (avail < resp_max) ? avail : resp_max;
           for (int i = 0; i < to_read; i++) {
             int b = _oc->read();
-            resp_base[i] = (b < 0) ? 0 : (int32_t)(b & 0xFF);
+            tc_chr_put(resp_base, resp_ib, i, (b < 0) ? 0 : (int32_t)(b & 0xFF));
           }
           result = to_read;
           break;
@@ -17872,6 +17880,12 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         TC_PUSH(vm, -3);
         break;
       }
+      // byte[]-aware (Andreas 14.12.2026); also never read/write past the script's buffer.
+      const bool buf_ib = tc_ref_is_bytes(buf_ref);
+      if (len > 0 && len > tc_ref_maxlen(vm, buf_ref)) {
+        TC_PUSH(vm, -3);
+        break;
+      }
       uint8_t  stack_buf[256];
       uint8_t *call_buf = (len <= (int32_t)sizeof(stack_buf))
                           ? stack_buf
@@ -17881,13 +17895,13 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         break;
       }
       for (int32_t k = 0; k < len; k++) {
-        call_buf[k] = (uint8_t)(buf_base[k] & 0xFF);
+        call_buf[k] = (uint8_t)(tc_chr_get(buf_base, buf_ib, k) & 0xFF);
       }
       // Cast to the (BUF, INT) -> INT shape and invoke.
       typedef int (*tc_blib_buf_int_fn)(uint8_t *, int);
       int32_t result = ((tc_blib_buf_int_fn)r->fn)(call_buf, (int)len);
       if (r->arg_types[0] == TC_ARG_BUF_RW && buf_base) {          // result buffer: hand the bytes back to the script
-        for (int32_t k = 0; k < len; k++) buf_base[k] = call_buf[k];
+        for (int32_t k = 0; k < len; k++) tc_chr_put(buf_base, buf_ib, k, call_buf[k]);
       }
       if (call_buf != stack_buf) free(call_buf);
       TC_PUSH(vm, result);
@@ -18139,7 +18153,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!buf || !tc_ble.have_cur) { TC_PUSH(vm, 0); break; }
       int32_t maxc = tc_ref_maxlen(vm, a);
       int n = 0;
-      for (; n < 6 && n < maxc; n++) buf[n] = (int32_t)tc_ble.cur.mac[n];
+      for (; n < 6 && n < maxc; n++) tc_chr_put(buf, tc_ref_is_bytes(a), n, (int32_t)tc_ble.cur.mac[n]);
       TC_PUSH(vm, n);
       break;
     }
@@ -18159,7 +18173,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!buf || !tc_ble.have_cur) { TC_PUSH(vm, 0); break; }
       int32_t maxc = tc_ref_maxlen(vm, a);
       int n = 0;
-      for (; n < tc_ble.cur.mfglen && n < maxc; n++) buf[n] = (int32_t)tc_ble.cur.mfg[n];
+      for (; n < tc_ble.cur.mfglen && n < maxc; n++) tc_chr_put(buf, tc_ref_is_bytes(a), n, (int32_t)tc_ble.cur.mfg[n]);
       TC_PUSH(vm, n);
       break;
     }
@@ -18173,7 +18187,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t mref = TC_POP(vm);
       int32_t *mb = tc_resolve_ref(vm, mref);
       if (!mb) { TC_PUSH(vm, 0); break; }
-      for (int i = 0; i < 6; i++) tc_gatt.mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) tc_gatt.mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       tc_gatt.addrtype = (uint8_t)type;
       tc_gatt.svc = (uint16_t)svc;
       TC_PUSH(vm, 1);
@@ -18192,7 +18207,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *p = tc_resolve_ref(vm, wref);
       if (wlen < 0) wlen = 0;
       if (wlen > (int32_t)sizeof(wb)) wlen = sizeof(wb);
-      if (p) { for (int i = 0; i < wlen; i++) wb[i] = (uint8_t)(p[i] & 0xff); }
+      if (p && wlen > tc_ref_maxlen(vm, wref)) wlen = tc_ref_maxlen(vm, wref);   // byte[]-aware (Andreas 14.12.2026)
+      if (p) { for (int i = 0; i < wlen; i++) wb[i] = (uint8_t)(tc_chr_get(p, tc_ref_is_bytes(wref), i) & 0xff); }
       TC_PUSH(vm, tc_ble_gatt_start(tc_gatt.mac, tc_gatt.addrtype, tc_gatt.svc, chr, 0, p ? wb : nullptr, p ? wlen : 0));
       break;
     }
@@ -18210,7 +18226,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t tmp[MAX_BLE_DATA_LEN_TC];
       int n = tc_ble_gatt_copy(tmp, sizeof(tmp));
       int i = 0;
-      for (; i < n && i < maxc; i++) buf[i] = (int32_t)tmp[i];
+      for (; i < n && i < maxc; i++) tc_chr_put(buf, tc_ref_is_bytes(a), i, (int32_t)tmp[i]);
       TC_PUSH(vm, i);
       break;
     }
@@ -18223,7 +18239,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       const char *svc = tc_get_const_str(vm, cs);
       if (!mb || !svc) { TC_PUSH(vm, 0); break; }
       uint8_t mac[6];
-      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       tc_ble_spp_target(mac, type, svc);
       TC_PUSH(vm, 1);
       break;
@@ -18256,7 +18273,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       TC_UBUF(tmp, 256);
       if (n > (int32_t)sizeof(tmp)) { n = sizeof(tmp); }
       int got = tc_ble_spp_read(tmp, n);
-      for (int i = 0; i < got; i++) { buf[i] = (int32_t)tmp[i]; }
+      for (int i = 0; i < got; i++) { tc_chr_put(buf, tc_ref_is_bytes(ref), i, (int32_t)tmp[i]); }
       TC_PUSH(vm, got);
       break;
     }
@@ -18271,7 +18288,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (n > kap) { n = kap; }
       TC_UBUF(tmp, 128);
       if (n > (int32_t)sizeof(tmp)) { n = sizeof(tmp); }
-      for (int i = 0; i < n; i++) { tmp[i] = (uint8_t)(buf[i] & 0xff); }
+      for (int i = 0; i < n; i++) { tmp[i] = (uint8_t)(tc_chr_get(buf, tc_ref_is_bytes(ref), i) & 0xff); }
       TC_PUSH(vm, tc_ble_spp_write(uuid, tmp, n));
       break;
     }
@@ -18305,7 +18322,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *mb  = tc_resolve_ref(vm, mref);
       if (!mb) { TC_PUSH(vm, 0); break; }
       uint8_t mac[6];
-      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(mb[i] & 0xff);
+      if (tc_ref_maxlen(vm, mref) < 6) { TC_PUSH(vm, 0); break; }   // byte[]-aware (Andreas 14.12.2026)
+      for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(tc_chr_get(mb, tc_ref_is_bytes(mref), i) & 0xff);
       TC_BUF(txt, 700);
       tc_ble_gatt_dump(mac, type, txt, sizeof(txt));
       TC_PUSH(vm, tc_cstr_to_ref(vm, oref, txt));
@@ -18359,7 +18377,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       uint8_t tmp[MAX_BLE_DATA_LEN_TC];
       int n = tc_ble_srv_read(hh, tmp, sizeof(tmp));
       int i = 0;
-      for (; i < n && i < maxc; i++) buf[i] = (int32_t)tmp[i];
+      for (; i < n && i < maxc; i++) tc_chr_put(buf, tc_ref_is_bytes(vref), i, (int32_t)tmp[i]);
       TC_PUSH(vm, i);
       break;
     }
@@ -18372,7 +18390,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *p = tc_resolve_ref(vm, vref);
       if (vlen < 0) vlen = 0;
       if (vlen > (int32_t)sizeof(wb)) vlen = sizeof(wb);
-      if (p) { for (int i = 0; i < vlen; i++) wb[i] = (uint8_t)(p[i] & 0xff); }
+      if (p && vlen > tc_ref_maxlen(vm, vref)) vlen = tc_ref_maxlen(vm, vref);   // byte[]-aware (Andreas 14.12.2026)
+      if (p) { for (int i = 0; i < vlen; i++) wb[i] = (uint8_t)(tc_chr_get(p, tc_ref_is_bytes(vref), i) & 0xff); }
       tc_ble_srv_set(hh, p ? wb : nullptr, p ? vlen : 0, (id == SYS_BLE_SRV_NOTIFY) ? 1 : 0);
       TC_PUSH(vm, 1);
       break;
@@ -19067,13 +19086,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t srcMax = tc_ref_maxlen(vm, a);
       char *desc = (char *)malloc(srcMax + 1);
       if (!desc) { TC_PUSH(vm, -1); break; }
-      int32_t len = 0;
-      for (int32_t i = 0; i < srcMax; i++) {
-        if (src[i] == 0) break;
-        desc[i] = (char)(src[i] & 0xFF);
-        len++;
-      }
-      desc[len] = 0;
+      int32_t len = tc_ref_to_cstr(vm, a, desc, srcMax + 1);   // byte[]-aware, NUL-terminated
       // homekit_main declared at top of file
       int32_t ret = homekit_main(desc, 0);
       // desc is used by the HAP thread — don't free it (it's referenced as hk_desc)
@@ -19301,18 +19314,20 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
         break;
       }
       // Pull source bytes out of the int32 array into a local buffer.
+      // byte[]-aware (Andreas 14.12.2026): a packed byte[] holds one char per byte.
       int32_t srcMax = tc_ref_maxlen(vm, src_ref);
+      const bool src_ib = tc_ref_is_bytes(src_ref);
       char buf[TC_SHARE_STR_LEN + 1];
       int32_t si = 0;
-      while (src[si] != 0 && si < srcMax && si < (int32_t)sizeof(buf) - 1) {
-        buf[si] = (char)(src[si] & 0xFF);
+      while (si < srcMax && tc_chr_get(src, src_ib, si) != 0 && si < (int32_t)sizeof(buf) - 1) {
+        buf[si] = (char)(tc_chr_get(src, src_ib, si) & 0xFF);
         si++;
       }
       buf[si] = '\0';
       // Detect truncation: source ran past buf capacity. Only flag when
       // the source still has content at si — i.e. we stopped because of
       // buf size, not source NUL.
-      bool truncated = (si == (int32_t)sizeof(buf) - 1) && (si < srcMax) && (src[si] != 0);
+      bool truncated = (si == (int32_t)sizeof(buf) - 1) && (si < srcMax) && (tc_chr_get(src, src_ib, si) != 0);
       if (truncated) {
         AddLog(LOG_LEVEL_INFO, PSTR("TCC: shareSetStr(\"%s\") source truncated at %d B (TC_SHARE_STR_LEN=%d). Raise it in user_config_override.h if you need longer strings."),
                key, (int)si, (int)TC_SHARE_STR_LEN);
@@ -19351,7 +19366,6 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       int32_t *dst = tc_resolve_ref(vm, dst_ref);
       int32_t copied = 0;
       if (key && dst) {
-        int32_t maxSlots = tc_ref_maxlen(vm, dst_ref);
         char buf[TC_SHARE_STR_LEN + 1];
         buf[0] = '\0';
         // 1.6.23 — bounded try-lock (see SYS_SHARE_GET_INT note). STR is the
@@ -19364,7 +19378,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           }
           tc_share_unlock();
         }
-        copied = tc_sprintf_to_ref(dst, maxSlots, buf);
+        copied = tc_cstr_to_ref(vm, dst_ref, buf);   // byte[]-aware: was int32 per char with a BYTE capacity
       }
       TC_PUSH(vm, copied);
       break;

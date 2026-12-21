@@ -302,8 +302,8 @@ int tc_ble_spp_sub(const char *chruuid) {
   auto cb = [](NimBLERemoteCharacteristic*, uint8_t *d, size_t l, bool) {
     tc_spp_push(d, (int)l);
   };
-  if (c->canNotify())   { return c->subscribe(true,  cb, false) ? 1 : 0; }
-  if (c->canIndicate()) { return c->subscribe(false, cb, false) ? 1 : 0; }
+  if (c->canNotify())   { return c->subscribe(true,  cb, true) ? 1 : 0; }
+  if (c->canIndicate()) { return c->subscribe(false, cb, true) ? 1 : 0; }
   return 0;
 }
 
