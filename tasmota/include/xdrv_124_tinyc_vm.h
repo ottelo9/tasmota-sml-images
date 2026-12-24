@@ -39,9 +39,9 @@ int tc_mqtt_unsubscribe(const char *topic);
 
 // Forward declarations for dynamic task spawn — defined in xdrv_124_tinyc.ino
 #ifdef ESP32
-int tc_spawn_task_create(const char *name, uint16_t stack_kb);
-int tc_spawn_task_kill(const char *name);
-int tc_spawn_task_running(const char *name);
+int tc_spawn_task_create(void *caller_vm, const char *name, uint16_t stack_kb);
+int tc_spawn_task_kill(void *caller_vm, const char *name);
+int tc_spawn_task_running(void *caller_vm, const char *name);
 void tc_spawn_task_cleanup_slot(uint8_t slot_idx);
 // True if the CURRENT FreeRTOS task is a spawnTask worker (any slot). Used to
 // tell a worker's own blocking net syscall (allowed) apart from a loopTask
@@ -2162,7 +2162,7 @@ struct TINYC {
   uint8_t  page_count;            // number of registered pages
   uint8_t  current_page;          // current page being rendered (for wPage())
   // Custom web handlers (webOn)
-#define TC_MAX_WEB_HANDLERS 7
+#define TC_MAX_WEB_HANDLERS 10
   char     web_handler_url[TC_MAX_WEB_HANDLERS][32];
   uint8_t  web_handler_count;
   // webOn(n, url) belongs to the slot that called it, and n is that program's OWN number: the table index is
@@ -2227,7 +2227,15 @@ struct TINYC {
 #endif
 #ifdef ESP32
   // Port 82 download server — background task for large file serving
+#ifdef USE_WEBSERVER
+  // 21.12.2026: a TasmotaWebServer, so webOn pages can be served on port 82 too
+  // (TC_DLWebOnDispatch hands it to the handler as the global Webserver). On ESP32
+  // TasmotaWebServer and ESP8266WebServer are siblings (both derive from WebServer),
+  // a cast between them is not possible.
+  TasmotaWebServer *dl_server;       // download server on port TC_DLPORT
+#else
   ESP8266WebServer *dl_server;       // download server on port TC_DLPORT
+#endif
   volatile bool     dl_busy;         // download task is running
 #endif
   // Email state (requires USE_SENDMAIL)
@@ -2247,18 +2255,30 @@ struct TINYC {
 #endif
 } *Tinyc = nullptr;
 
-// Currently executing slot — set before VM execution, used by output functions
+// Currently executing slot — set before VM execution, used by output functions.
+//
+// ⚠️ ONE PER TASK on the ESP32 (24.12.2026). It used to be one global for all tasks: while the main() of slot A ran in its own
+// task, the loop task dispatched a callback of slot B, pointed it at B and set it to nullptr afterwards. spawnTask() in A's
+// main() then answered "no active slot" (Andreas: 1 of 8 starts) or, worse, looked for the function in slot B; print() lines
+// got lost or landed in the buffer of the other slot. Every task sets the pointer itself before it runs a VM, so a thread-local
+// variable is all it takes (4 bytes per task stack).
+#ifdef ESP32
+static thread_local TcSlot *tc_current_slot = nullptr;
+#else
 static TcSlot *tc_current_slot = nullptr;
+#endif
 
-// The slot that OWNS a VM. tc_current_slot is one global for all slots: while
-// slot A's main() runs in its own task, the main loop may dispatch a callback
-// of slot B and re-point it. A syscall that records something per slot must
-// therefore not trust it. Seen on .118 (2026-09-23): slots 4 and 5 started a
+// The slot that OWNS a VM. tc_current_slot can be wrong inside a syscall: a
+// callback of slot B that runs nested in the same task (tasmCmd() in slot A
+// reaches the Command() of slot B) re-points it, and until 24.12.2026 other
+// tasks did so too. A syscall that records something per slot must therefore
+// not trust it. Seen on .118 (2026-09-23): slots 4 and 5 started a
 // few seconds apart, slot 5's addCommand("EALARM") landed in slot 4 and every
-// EALARM command answered "Error". Worker VMs (spawnTask) are not a slot's
-// primary VM and fall back to tc_current_slot.
+// EALARM command answered "Error". A worker VM (spawnTask) is not a slot's
+// primary VM; its heap_peer is.
 static TcSlot *tc_slot_of_vm(TcVM *vm) {
   if (Tinyc && vm) {
+    if (vm->heap_shared && vm->heap_peer) { vm = (TcVM *)vm->heap_peer; }   // worker VM -> the slot's primary VM
     for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
       TcSlot *s = Tinyc->slots[i];
       if (s && &s->vm == vm) return s;
@@ -4685,6 +4705,16 @@ static void tc_udp_init(void) {
   }
 }
 
+// Close the general-purpose UDP port (udp(0, port) / udp(9, group, port)).
+static void tc_udp_port_close(void) {
+  if (!Tinyc || !Tinyc->udp_port_open) return;
+  Tinyc->udp_port.stop();                          // also drops a multicast membership
+  Tinyc->udp_port_open = false;
+  Tinyc->udp_port_num = 0;
+  Tinyc->udp_port_mcast = IPAddress(0,0,0,0);
+  Tinyc->udp_port_owner = nullptr;
+}
+
 // stopping_slot = the slot being unloaded (nullptr = stop everything). The general-purpose port (udp(0, port)) belongs to the slot that opened
 // it: the stop of ANOTHER slot must not close it. It used to, and a program in slot 1 that was (re)loaded killed the UDP service of slot 0
 // (sml_eco_shelly.tc binds once and never rebinds) while HTTP kept working. #142, reproduced on an ESP32-C3 11.11.2026.
@@ -4699,12 +4729,8 @@ static void tc_udp_stop(void *stopping_slot = nullptr) {
   tc_udp_free_arrays();
   Tinyc->udp_used = false;
   // Stop general-purpose UDP port -- but only when it is this slot's (or nobody's)
-  if (Tinyc->udp_port_open && !(stopping_slot && Tinyc->udp_port_owner && Tinyc->udp_port_owner != stopping_slot)) {
-    Tinyc->udp_port.stop();
-    Tinyc->udp_port_open = false;
-    Tinyc->udp_port_num = 0;
-    Tinyc->udp_port_mcast = IPAddress(0,0,0,0);
-    Tinyc->udp_port_owner = nullptr;
+  if (!(stopping_slot && Tinyc->udp_port_owner && Tinyc->udp_port_owner != stopping_slot)) {
+    tc_udp_port_close();
   }
   // Stop all outgoing TCP client slots
   for (uint8_t _s = 0; _s < TC_TCP_CLI_SLOTS; _s++) {
@@ -4918,7 +4944,71 @@ static void tc_udp_poll(void) {
 // handler reads the answer back from the LOG BUFFER instead: raise the temporary log level
 // so the "RSL: RESULT = {...}" line is kept, run the command, take the JSON from the lines
 // logged since. Same here, same merge rule as /cm (several answers become one object).
+static String tc_command_response_here(const char *cmd);
+
+// tc_run_on_loop() for a syscall. The job may run a callback of another slot (tasmCmd -> Command()), and when the caller already is
+// on the loop task that happens in this very task and leaves tc_current_slot at nullptr: put it back.
+static void tc_slot_job(void (*fn)(void *), void *ctx) {
+  TcSlot *cs = tc_current_slot;
+  tc_run_on_loop(fn, ctx);
+  tc_current_slot = cs;
+}
+
+// setPower(relay, state)
+struct TcRelayJob { int32_t relay; int32_t state; };
+static void tc_relay_job(void *ctx) {
+  TcRelayJob *j = (TcRelayJob*)ctx;
+  ExecuteCommandPower(j->relay, j->state, SRC_IGNORE);
+}
+
+// mqttSubscribe() / mqttUnsubscribe(): the packets go out through the same MQTT client
+struct TcSubJob { const char *topic; bool on; int res; };
+static void tc_sub_job(void *ctx) {
+  TcSubJob *j = (TcSubJob*)ctx;
+  j->res = j->on ? tc_mqtt_subscribe(j->topic) : tc_mqtt_unsubscribe(j->topic);
+}
+
+// Writing tasm_power / tasm_dimmer from a slot task: on the loop task as well, the
+// switch and the dimmer publish their new state via MQTT.
+static void tc_power_job(void *ctx) {
+  int32_t val = *(int32_t*)ctx;
+  for (uint32_t i = 0; i < TasmotaGlobal.devices_present; i++) {
+    ExecuteCommandPower(i + 1, (val >> i) & 1, SRC_IGNORE);
+  }
+}
+#ifdef USE_LIGHT
+static void tc_dimmer_job(void *ctx) {
+  char cmd[16];
+  snprintf_P(cmd, sizeof(cmd), PSTR("Dimmer %d"), *(int32_t*)ctx);
+  ExecuteCommand(cmd, SRC_IGNORE);
+}
+#endif
+
+// mqttPublish() on the loop task (same reason as tasmCmd below). Payload/topic are the
+// caller's buffers; the caller waits until the job is done, so they stay valid.
+struct TcPubJob { const char *topic; const char *payload; uint32_t lvl; bool with_lvl; };
+static void tc_pub_job(void *ctx) {
+  TcPubJob *j = (TcPubJob*)ctx;
+  if (j->with_lvl) MqttPublishPayload(j->topic, j->payload, 0, false, j->lvl);
+  else             MqttPublishPayload(j->topic, j->payload);
+}
+
+// ⚠️ Runs on the loop task (tc_run_on_loop, see xdrv_124_tinyc.ino): ExecuteCommand publishes
+// its answer via MQTT, and the MQTT client must only be used from the loop task. Called from a
+// slot's TaskLoop it used to corrupt the MQTT connection ("malformed packet", 22.12.2026).
+struct TcCmdJob { const char *cmd; String out; };
+static void tc_command_job(void *ctx) {
+  TcCmdJob *j = (TcCmdJob*)ctx;
+  j->out = tc_command_response_here(j->cmd);
+}
 static String tc_command_response(const char *cmd) {
+  TcCmdJob j;
+  j.cmd = cmd;
+  tc_slot_job(tc_command_job, &j);
+  return j.out;
+}
+
+static String tc_command_response_here(const char *cmd) {
   String out;
   uint32_t curridx = TasmotaGlobal.log_buffer_pointer;
   TasmotaGlobal.templog_level = LOG_LEVEL_INFO;
@@ -8519,7 +8609,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       break;
     case SYS_SET_POWER:
       b = TC_POP(vm); a = TC_POP(vm);  // relay, state
-      ExecuteCommandPower(a, b, SRC_IGNORE);
+      { TcRelayJob j = { a, b };          // on the loop task: switching publishes POWER via MQTT
+        tc_slot_job(tc_relay_job, &j); }
       break;
     case SYS_TASM_CMD: {
       int32_t buf_ref = TC_POP(vm);    // output buffer array ref
@@ -12033,16 +12124,12 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
             TasmotaGlobal.tele_period = 0;
           }
           break;
-        case 5:  // tasm_power
-          for (uint32_t i = 0; i < TasmotaGlobal.devices_present; i++) {
-            ExecuteCommandPower(i + 1, (val >> i) & 1, SRC_IGNORE);
-          }
+        case 5:  // tasm_power (on the loop task: switching publishes POWER via MQTT, see tc_power_job)
+          tc_slot_job(tc_power_job, &val);
           break;
         case 6: // tasm_dimmer
 #ifdef USE_LIGHT
-          { char cmd[16];
-            snprintf_P(cmd, sizeof(cmd), PSTR("Dimmer %d"), val);
-            ExecuteCommand(cmd, SRC_IGNORE); }
+          tc_slot_job(tc_dimmer_job, &val);   // same reason
 #endif
           break;
 #ifdef USE_SML_M
@@ -13873,7 +13960,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_ON: {
       // Register custom web endpoint: webOn(handler_num, "/url/path")
       int32_t ci = TC_POP(vm);   // url const index
-      int32_t hn = TC_POP(vm);   // handler number (1-4)
+      int32_t hn = TC_POP(vm);   // handler number (1..TC_MAX_WEB_HANDLERS)
       const char *url = tc_get_const_str(vm, ci);
 #ifdef USE_WEBSERVER
       if (url && Tinyc && hn >= 1 && hn <= TC_MAX_WEB_HANDLERS) {
@@ -18550,13 +18637,17 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_MQTT_SUBSCRIBE: {  // mqttSubscribe("topic") -> int slot or -1
       int32_t ci = TC_POP(vm);
       const char *topic = tc_get_const_str(vm, ci);
-      TC_PUSH(vm, topic ? tc_mqtt_subscribe(topic) : -1);
+      TcSubJob j = { topic, true, -1 };
+      if (topic) { tc_slot_job(tc_sub_job, &j); }   // on the loop task, like mqttPublish
+      TC_PUSH(vm, j.res);
       break;
     }
     case SYS_MQTT_UNSUBSCRIBE: {  // mqttUnsubscribe("topic") -> int 0=ok or -1
       int32_t ci = TC_POP(vm);
       const char *topic = tc_get_const_str(vm, ci);
-      TC_PUSH(vm, topic ? tc_mqtt_unsubscribe(topic) : -1);
+      TcSubJob j = { topic, false, -1 };
+      if (topic) { tc_slot_job(tc_sub_job, &j); }
+      TC_PUSH(vm, j.res);
       break;
     }
     // ⚠️ MQTT can be switched off on the device: `SetOption3` (default MQTT_USE
@@ -18581,7 +18672,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!Settings->flag.mqtt_enabled) { TC_PUSH(vm, -2); break; }   // SetOption3 off
       if (lvl < LOG_LEVEL_NONE) lvl = LOG_LEVEL_NONE;
       if (lvl > LOG_LEVEL_DEBUG_MORE) lvl = LOG_LEVEL_DEBUG_MORE;
-      MqttPublishPayload(topic, payload, 0, false, (uint32_t)lvl);
+      { TcPubJob j = { topic, payload, (uint32_t)lvl, true };   // on the loop task, see tc_pub_job
+        tc_slot_job(tc_pub_job, &j); }
       (void)pl;
       TC_PUSH(vm, 0);
       break;
@@ -18594,7 +18686,8 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       if (!Settings->flag.mqtt_enabled) {
         TC_PUSH(vm, -2);                                 // SetOption3 off — see above
       } else if (topic && payload) {
-        MqttPublishPayload(topic, payload);
+        TcPubJob j = { topic, payload, 0, false };          // on the loop task, see tc_pub_job
+        tc_slot_job(tc_pub_job, &j);
         TC_PUSH(vm, 0);
       } else {
         TC_PUSH(vm, -1);
@@ -18607,7 +18700,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_SPAWN_TASK: {  // spawnTask("name") -> int
       int32_t ci = TC_POP(vm);
       const char *name = tc_get_const_str(vm, ci);
-      TC_PUSH(vm, name ? tc_spawn_task_create(name, 0) : -1);
+      TC_PUSH(vm, name ? tc_spawn_task_create(vm, name, 0) : -1);
       break;
     }
     case SYS_SPAWN_TASK_STACK: {  // spawnTask("name", stack_kb) -> int
@@ -18618,19 +18711,19 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
       // 16 KB upper clamp — plenty for HTTP/TLS clients.
       if (kb < 3)  kb = 3;
       if (kb > 16) kb = 16;
-      TC_PUSH(vm, name ? tc_spawn_task_create(name, (uint16_t)kb) : -1);
+      TC_PUSH(vm, name ? tc_spawn_task_create(vm, name, (uint16_t)kb) : -1);
       break;
     }
     case SYS_KILL_TASK: {  // killTask("name") -> int (0=signaled, -1=not running)
       int32_t ci = TC_POP(vm);
       const char *name = tc_get_const_str(vm, ci);
-      TC_PUSH(vm, name ? tc_spawn_task_kill(name) : -1);
+      TC_PUSH(vm, name ? tc_spawn_task_kill(vm, name) : -1);
       break;
     }
     case SYS_TASK_RUNNING: {  // taskRunning("name") -> int (0/1)
       int32_t ci = TC_POP(vm);
       const char *name = tc_get_const_str(vm, ci);
-      TC_PUSH(vm, name ? tc_spawn_task_running(name) : 0);
+      TC_PUSH(vm, name ? tc_spawn_task_running(vm, name) : 0);
       break;
     }
 #else
@@ -22799,6 +22892,7 @@ static bool tc_slot_web_ready(TcSlot *s, const char *name, bool may_wait = true)
   uint32_t deadline = tc_web_pass_deadline ? tc_web_pass_deadline
                                            : (millis() + TC_WEB_PASS_BUDGET_MS);
   while ((int32_t)(deadline - millis()) > 0) {
+    tc_loop_job_pump();            // the slot may be waiting for us (tasmCmd in its TaskLoop)
     delay(1);                      // yields to the VM task and feeds the WDT
     if (tc_slot_dispatchable(s)) { return true; }
     if (s->vm.error != TC_OK) { return false; }
@@ -22841,7 +22935,7 @@ static void tc_slot_callback(TcSlot *s, const char *name, uint32_t wait_ticks = 
       uint32_t left = pdMS_TO_TICKS((uint32_t)left_ms);
       if (left < take) { take = left; }
     }
-    if (!s->vm_mutex || xSemaphoreTake(s->vm_mutex, (TickType_t)take) == pdTRUE) {
+    if (!s->vm_mutex || tc_vm_lock_ms(s->vm_mutex, pdTICKS_TO_MS(take))) {
       if (tc_slot_dispatchable(s)) { break; }     // -> dispatch below, mutex held
       if (s->vm_mutex) xSemaphoreGive(s->vm_mutex);
     }
@@ -22996,9 +23090,12 @@ static void TinyCStopVM(TcSlot *s) {
     s->task_stop = true;
     s->vm.error = TC_ERR_INSTRUCTION_LIMIT;  // causes immediate exit from step loop
     // Wait for task to exit (max 2s)
+    tc_loop_job_stopping(true);                    // its tasmCmd()/mqttPublish() may be waiting for US
     for (int i = 0; i < 200 && s->task_running; i++) {
+      tc_loop_job_pump();
       delay(10);
     }
+    tc_loop_job_stopping(false);
     if (s->task_running) {
       AddLog(LOG_LEVEL_ERROR, PSTR("TCC: Task did not stop in time (%s), abandoned"), s->filename);
       s->task_running = false;
@@ -23045,6 +23142,10 @@ static void TinyCStopVM(TcSlot *s) {
     }
     if (!udp_still_needed) {
       tc_udp_stop((void *)s);
+    } else if (Tinyc->udp_port_owner == (void *)s) {
+      // Another slot keeps the UDP globals alive, but the general-purpose port was opened by THIS slot and nobody reads it any
+      // more: it stayed open, and every packet that still arrived held a receive buffer (Andreas, 23.12.2026).
+      tc_udp_port_close();
     }
   }
   tc_tcp_server_stop_if_unused((void *)s);

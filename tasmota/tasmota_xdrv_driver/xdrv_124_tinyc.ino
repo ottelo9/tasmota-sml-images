@@ -105,9 +105,13 @@ static void HandleTinyCWebOn4(void);
 static void HandleTinyCWebOn5(void);
 static void HandleTinyCWebOn6(void);
 static void HandleTinyCWebOn7(void);
+static void HandleTinyCWebOn8(void);
+static void HandleTinyCWebOn9(void);
+static void HandleTinyCWebOn10(void);
 static void (*const TinyCWebOnHandlers[])(void) = {
   HandleTinyCWebOn1, HandleTinyCWebOn2, HandleTinyCWebOn3, HandleTinyCWebOn4,
-  HandleTinyCWebOn5, HandleTinyCWebOn6, HandleTinyCWebOn7
+  HandleTinyCWebOn5, HandleTinyCWebOn6, HandleTinyCWebOn7, HandleTinyCWebOn8,
+  HandleTinyCWebOn9, HandleTinyCWebOn10
 };
 
 // mDNS support (for SYS_MDNS syscall)
@@ -155,21 +159,163 @@ static void (*const TinyCWebOnHandlers[])(void) = {
 #endif
 
 #ifdef ESP32
-// Take a TinyC VM mutex. On the loop task with the Matter plugin hand-over
-// (MTRC_MARSHAL, boards with XIP from PSRAM) it waits in 5 ms steps and runs
-// the Matter call another task is waiting for: that task may be the one
-// holding this mutex (a script's main() in its VM task calling matterAdd()),
-// and it waits for the loop task. Everywhere else: a plain blocking take.
+/*********************************************************************************************\
+ * Run a piece of work on the Arduino loop task (tc_run_on_loop)
+ *
+ * ⚠️ MQTT IS NOT THREAD-SAFE (22.12.2026): tasmCmd() ran ExecuteCommand()
+ * directly in the slot's own FreeRTOS task (TaskLoop, main(), spawnTask). ExecuteCommand
+ * publishes its answer via MQTT, while the loop task reads and writes the same MQTT client at
+ * the same time (PubSubClient uses ONE buffer for receive and send). The broker log showed it:
+ * "disconnected: malformed packet" every few seconds and "Protocol error from <client>: CONNACK
+ * when not a bridge" (the device sent back bytes it had just received), plus garbage commands
+ * like "cmnd/<topic>/POWER = }1". Every such error throws the device off the broker. Same for
+ * mqttPublish() and writing tasm_power from a slot task.
+ * Now such calls are handed to the loop task and the slot task waits for the result. The loop
+ * task runs the job in FUNC_LOOP and also while it waits for a VM mutex or a dispatchable slot
+ * (else both would wait for each other). If the loop task does not take the job within
+ * TC_LOOP_JOB_WAIT_MS (it is blocked somewhere else), the slot task runs it itself as before
+ * and logs that once per minute, so nothing hangs.
+\*********************************************************************************************/
+extern TaskHandle_t loopTaskHandle;                 // arduino-esp32 main.cpp
+
+#ifndef TC_LOOP_JOB_WAIT_MS
+#define TC_LOOP_JOB_WAIT_MS 2000
+#endif
+
+typedef void (*TcLoopFn)(void *ctx);
+static SemaphoreHandle_t tc_lj_mutex = xSemaphoreCreateMutex();   // one job at a time (slot tasks queue here)
+static portMUX_TYPE      tc_lj_mux   = portMUX_INITIALIZER_UNLOCKED;
+static TcLoopFn          tc_lj_fn    = nullptr;
+static void             *tc_lj_ctx   = nullptr;
+static volatile uint8_t  tc_lj_state = 0;          // 0 idle, 1 waiting for the loop task, 2 running there, 3 done
+static uint32_t          tc_lj_fallbacks = 0;      // jobs the loop task did not take in time
+static uint32_t          tc_lj_last_log  = 0;
+static volatile int8_t   tc_lj_stopping  = 0;      // > 0: a slot is being stopped, see tc_loop_job_stopping()
+
+// TinyCStopVM() waits up to 2 s for the slot's tasks, as long as such a task waits for the loop task. A task that is queued behind
+// a job which itself is stopping the slot (tasmCmd("TinyCStop 1") while slot 1 is in tasmCmd() too) would be given up as
+// "abandoned" and its VM freed under it. While this is set nobody waits in the queue: the call runs in the slot task at once.
+static void tc_loop_job_stopping(bool on) {
+  portENTER_CRITICAL(&tc_lj_mux);
+  tc_lj_stopping += on ? 1 : -1;
+  portEXIT_CRITICAL(&tc_lj_mux);
+}
+
+static inline bool tc_on_loop_task(void) {
+  return (loopTaskHandle == nullptr) || (xTaskGetCurrentTaskHandle() == loopTaskHandle);
+}
+
+// Loop task: run a waiting job, if any. Cheap when there is none (one volatile read).
+static void tc_loop_job_pump(void) {
+  if (tc_lj_state != 1) return;
+  if (!tc_on_loop_task()) return;
+  TcLoopFn fn;
+  void *ctx;
+  portENTER_CRITICAL(&tc_lj_mux);
+  if (tc_lj_state != 1) { portEXIT_CRITICAL(&tc_lj_mux); return; }
+  tc_lj_state = 2;
+  fn  = tc_lj_fn;
+  ctx = tc_lj_ctx;
+  portEXIT_CRITICAL(&tc_lj_mux);
+  // The loop task may be in the middle of something of its own (a console command, the telemetry JSON) and only waits for a mutex:
+  // the job must not leave its traces there. ExecuteCommand() rewrites the mailbox and clears the response buffer, and
+  // tc_command_response_here() ends the temporary log level of /cm -- a console command answered "{}" (24.12.2026).
+  XDRVMAILBOX mbox = XdrvMailbox;
+  uint8_t tlog = TasmotaGlobal.templog_level;
+  String resp = std::move(TasmotaGlobal.mqtt_data);
+  TasmotaGlobal.mqtt_data = "";
+  fn(ctx);
+  TasmotaGlobal.mqtt_data = std::move(resp);
+  TasmotaGlobal.templog_level = tlog;
+  XdrvMailbox = mbox;
+  tc_lj_state = 3;
+}
+
+// The loop task did not take the job in time: run it here as before (old behaviour) and say so.
+static void tc_loop_job_fallback(void (*fn)(void *), void *ctx) {
+  tc_lj_fallbacks++;
+  if (!tc_lj_last_log || (millis() - tc_lj_last_log) > 60000) {
+    tc_lj_last_log = millis();
+    AddLog(LOG_LEVEL_INFO, PSTR("TCC: loop task busy for %d ms, command runs in the slot task (%u times)"),
+           TC_LOOP_JOB_WAIT_MS, tc_lj_fallbacks);
+  }
+  fn(ctx);
+}
+
+// Any task: run fn(ctx) on the loop task and return when it is done.
+static void tc_run_on_loop(void (*fn)(void *), void *ctx) {
+  if (tc_on_loop_task() || !tc_lj_mutex) { fn(ctx); return; }
+  // Bounded wait for the job place too: another slot task may hold it while the loop task
+  // waits for THIS slot's VM mutex -> without a limit all three would wait for each other.
+  uint32_t q0 = millis();
+  while (xSemaphoreTake(tc_lj_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+    if (tc_lj_stopping > 0) { fn(ctx); return; }   // see tc_loop_job_stopping()
+    if ((millis() - q0) > TC_LOOP_JOB_WAIT_MS) {
+      tc_loop_job_fallback(fn, ctx);
+      return;
+    }
+  }
+  portENTER_CRITICAL(&tc_lj_mux);
+  tc_lj_fn    = fn;
+  tc_lj_ctx   = ctx;
+  tc_lj_state = 1;
+  portEXIT_CRITICAL(&tc_lj_mux);
+  uint32_t t0 = millis();
+  while (tc_lj_state != 3) {
+    if ((millis() - t0) > TC_LOOP_JOB_WAIT_MS) {
+      bool cancelled = false;
+      portENTER_CRITICAL(&tc_lj_mux);
+      if (tc_lj_state == 1) { tc_lj_state = 0; cancelled = true; }   // not taken yet: take it back
+      portEXIT_CRITICAL(&tc_lj_mux);
+      if (cancelled) {
+        tc_loop_job_fallback(fn, ctx);
+        break;
+      }
+      // state 2: the loop task is running it right now -> wait for the end
+    }
+    vTaskDelay(1);
+  }
+  tc_lj_state = 0;
+  xSemaphoreGive(tc_lj_mutex);
+}
+
+// Take a TinyC VM mutex. On the loop task it waits in 5 ms steps and meanwhile
+// runs the work another task is waiting for: that task may be the one holding
+// this mutex (a script's TaskLoop calling tasmCmd() or, with the Matter plugin
+// hand-over MTRC_MARSHAL, matterAdd()), and it waits for the loop task.
+// Everywhere else: a plain blocking take.
 static inline void tc_vm_lock(SemaphoreHandle_t m) {
+  if (tc_on_loop_task()) {
+    while (xSemaphoreTake(m, pdMS_TO_TICKS(5)) != pdTRUE) {
 #ifdef MTRC_MARSHAL
-  if (xTaskGetCurrentTaskHandle() == loopTaskHandle) {
-    while (xSemaphoreTake(m, pdMS_TO_TICKS(5)) != pdTRUE) { mtrc_run_job(); }
+      mtrc_run_job();
+#endif
+      tc_loop_job_pump();
+    }
     return;
   }
-#endif
   xSemaphoreTake(m, portMAX_DELAY);
 }
+
+// The same with a time limit; false = not obtained. Without the pump the loop task and a slot task that holds the mutex inside
+// tasmCmd() would wait for each other for the whole time, and the console command of a busy slot answered "Busy" (24.12.2026).
+static inline bool tc_vm_lock_ms(SemaphoreHandle_t m, uint32_t ms) {
+  if (!tc_on_loop_task()) { return xSemaphoreTake(m, pdMS_TO_TICKS(ms)) == pdTRUE; }
+  uint32_t t0 = millis();
+  while (xSemaphoreTake(m, (ms > 5) ? pdMS_TO_TICKS(5) : pdMS_TO_TICKS(ms)) != pdTRUE) {
+    if ((millis() - t0) >= ms) { return false; }
+#ifdef MTRC_MARSHAL
+    mtrc_run_job();
 #endif
+    tc_loop_job_pump();
+  }
+  return true;
+}
+#else  // ESP8266: no tasks, everything runs on the loop
+typedef void (*TcLoopFn)(void *ctx);
+static inline void tc_loop_job_pump(void) { }
+static inline void tc_run_on_loop(void (*fn)(void *), void *ctx) { fn(ctx); }
+#endif  // ESP32
 
 // Fork-owned TinyC-controlled MIPI-CSI camera (ESP32-P4). Included BEFORE the VM
 // header so its WcCsiCaptureJpeg / tcam_init / tcam_deinit / tcam_sensor_pid are
@@ -211,6 +357,8 @@ int32_t tc_dl_person_get(int32_t sel);
 #define USE_TINYC_REPO_IDE
 #endif
 #include "include/xdrv_124_tinyc_vm.h"
+// one wrapper per slot of the webOn table: raising TC_MAX_WEB_HANDLERS alone would read past the end
+static_assert(sizeof(TinyCWebOnHandlers) / sizeof(TinyCWebOnHandlers[0]) == TC_MAX_WEB_HANDLERS, "TinyCWebOnHandlers[] must have TC_MAX_WEB_HANDLERS entries");
 #include "include/xdrv_124_tinyc_repoide.h"   // /tcrepo page (USE_TINYC_REPO_IDE)
 
 // 16.11.2026 (Andreas, SMGW reader): upload token for port 83. With a web password set, port 83 accepts a file only
@@ -7047,6 +7195,7 @@ static void HandleTinyCWebOn(uint8_t handler_num) {
     // is about one tick wide, and a 20 ms poll steps straight over it.
     uint32_t _t0 = millis();
     while (!tc_slot_dispatchable(s) && (millis() - _t0) < TC_WEBON_HALTED_WAIT_MS) {
+      tc_loop_job_pump();   // the slot may be waiting for us (tasmCmd in its TaskLoop)
       delay(2); yield();
     } }
   if (!tc_slot_dispatchable(s)) {
@@ -7100,6 +7249,9 @@ static void HandleTinyCWebOn4(void) { HandleTinyCWebOn(4); }
 static void HandleTinyCWebOn5(void) { HandleTinyCWebOn(5); }
 static void HandleTinyCWebOn6(void) { HandleTinyCWebOn(6); }
 static void HandleTinyCWebOn7(void) { HandleTinyCWebOn(7); }
+static void HandleTinyCWebOn8(void) { HandleTinyCWebOn(8); }
+static void HandleTinyCWebOn9(void) { HandleTinyCWebOn(9); }
+static void HandleTinyCWebOn10(void) { HandleTinyCWebOn(10); }
 
 // ---- Camera JPEG endpoint: /tc_cam?slot=N — serve PSRAM slot directly ----
 #if defined(ESP32) && (defined(USE_WEBCAM) || defined(USE_TINYC_CAMERA))
@@ -7430,6 +7582,7 @@ static void HandleTinyCUI(void) {
     // is about one tick wide, and a 20 ms poll steps straight over it.
     uint32_t _t0 = millis();
     while (!tc_slot_dispatchable(s) && (millis() - _t0) < TC_WEBON_HALTED_WAIT_MS) {
+      tc_loop_job_pump();   // the slot may be waiting for us (tasmCmd in its TaskLoop)
       delay(2); yield();
     } }
   if (!tc_slot_dispatchable(s)) {
@@ -8384,14 +8537,53 @@ static void tc_ul_poll(void) {
   }
 }
 
+// 21.12.2026: webOn pages on port 82 too. Port 82 knew only /ufs/*, /ide and /, so a
+// script page like /smgwevu answered "Not found" there and had to be fetched from
+// port 80. Every unknown URL on port 82 is now looked up in the webOn table; on a
+// hit the same handler as on port 80 answers. The handler and the WSContent*/webSend
+// path write through the global Webserver, so it points at the port-82 server for
+// the duration of the call. Both servers are polled from the same loop (FUNC_LOOP),
+// so the port-80 server cannot run in between.
+static void TC_DLWebOnDispatch(void) {
+#ifdef USE_WEBSERVER
+  if (Tinyc && Tinyc->dl_server) {
+    String uri = Tinyc->dl_server->uri();
+    for (int i = 0; i < Tinyc->web_handler_count && i < TC_MAX_WEB_HANDLERS; i++) {
+      if (Tinyc->web_handler_url[i][0] && uri == Tinyc->web_handler_url[i]) {
+        TasmotaWebServer *port80 = Webserver;
+        Webserver = Tinyc->dl_server;      // a TasmotaWebServer under USE_WEBSERVER (see the Tinyc struct)
+        HandleTinyCWebOn(i + 1);
+        Webserver = port80;
+        return;
+      }
+    }
+  }
+#endif
+  if (Tinyc && Tinyc->dl_server) Tinyc->dl_server->send(404, "text/plain", "Not found");
+}
+
 // Initialize port 82 download server
 static void TC_DLServerInit(void) {
   if (!Tinyc || Tinyc->dl_server) return;  // already initialized
+#ifdef USE_WEBSERVER
+  // A TasmotaWebServer so TC_DLWebOnDispatch can hand it to the webOn handler as the
+  // global Webserver. Note: its own handleClient() (keep-alive override) now polls
+  // port 82; without webKeepAlive() in a handler it behaves like the framework one.
+  Tinyc->dl_server = new TasmotaWebServer(TC_DLPORT);
+  if (Tinyc->dl_server) {
+    // setKeepAlive() asks whether the client wanted the socket held; a header that is not collected reads as "".
+    // Host and Referer are what the core's access checks read.
+    static const char *hk[] = { "Referer", "Host", "Connection" };
+    Tinyc->dl_server->collectHeaders(hk, sizeof(hk) / sizeof(hk[0]));
+  }
+#else
   Tinyc->dl_server = new ESP8266WebServer(TC_DLPORT);
+#endif
   if (Tinyc->dl_server) {
     Tinyc->dl_server->on(UriGlob("/ufs/*"), HTTP_GET, TC_DLServeFile);
     Tinyc->dl_server->on("/ide", HTTP_GET, TC_DLServeIDE);
     Tinyc->dl_server->on("/", HTTP_GET, TC_DLRoot);
+    Tinyc->dl_server->onNotFound(TC_DLWebOnDispatch);   // webOn pages (see above)
     Tinyc->dl_server->begin();
     AddLog(LOG_LEVEL_INFO, PSTR("TCC: Download server started on port %d"), TC_DLPORT);
   }
@@ -8490,7 +8682,7 @@ int tc_mqtt_unsubscribe(const char *topic) {
   return -1;
 }
 
-// Re-send MQTT SUBSCRIBE packets after (re)connect. Hooked on FUNC_MQTT_INIT.
+// Re-send MQTT SUBSCRIBE packets after (re)connect. Hooked on FUNC_MQTT_SUBSCRIBE (every connect).
 static void tc_mqtt_resubscribe(void) {
   for (uint8_t i = 0; i < tc_mqtt_sub_count; i++) {
     if (tc_mqtt_subs[i].active) {
@@ -9031,14 +9223,15 @@ static void tc_worker_vm_body(void *param) {
 
 // Called from SYS_SPAWN_TASK / SYS_SPAWN_TASK_STACK syscalls.
 // stack_kb=0 → use default. Returns pool index (0..N-1) or -1.
-int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
+int tc_spawn_task_create(void *caller_vm, const char *name, uint16_t stack_kb) {
   if (!name || !name[0]) return -1;
   if (strlen(name) >= TC_SPAWN_NAME_LEN) {
     AddLog(LOG_LEVEL_ERROR, PSTR("TCC: spawnTask: name '%s' too long (max %d)"),
            name, TC_SPAWN_NAME_LEN - 1);
     return -1;
   }
-  if (!tc_current_slot) {
+  TcSlot *cslot = tc_slot_of_vm((TcVM *)caller_vm);   // by the calling VM, not tc_current_slot (24.12.2026)
+  if (!cslot) {
     AddLog(LOG_LEVEL_ERROR, PSTR("TCC: spawnTask: no active slot"));
     return -1;
   }
@@ -9046,12 +9239,12 @@ int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
   // Find slot index of the caller
   uint8_t sidx = 0xFF;
   for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
-    if (Tinyc->slots[i] == tc_current_slot) { sidx = i; break; }
+    if (Tinyc->slots[i] == cslot) { sidx = i; break; }
   }
   if (sidx == 0xFF) return -1;
 
   // Verify function is defined — fail early so users catch typos
-  TcVM *vm = &tc_current_slot->vm;
+  TcVM *vm = &cslot->vm;
   int cb_idx = -1;
   for (uint8_t i = 0; i < vm->callback_count; i++) {
     if (strcmp(vm->callbacks[i].name, name) == 0) { cb_idx = i; break; }
@@ -9094,7 +9287,7 @@ int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
 
   TcSpawnTask *entry = &tc_spawn_pool[free_idx];
   strlcpy(entry->name, name, TC_SPAWN_NAME_LEN);
-  entry->slot = tc_current_slot;
+  entry->slot = cslot;
   entry->slot_idx = sidx;
   entry->stop_requested = 0;
   entry->running = 1;
@@ -9108,9 +9301,9 @@ int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
 #ifdef USE_TINYC_WORKER_VM
   // Option 2: give the worker its OWN VM so the primary VM keeps dispatching callbacks
   // (worker + local UI on one slot). On OOM, worker_vm stays NULL -> fall back to borrow.
-  entry->worker_vm = tc_alloc_worker_vm(tc_current_slot, cb_idx);
+  entry->worker_vm = tc_alloc_worker_vm(cslot, cb_idx);
   if (entry->worker_vm) {
-    tc_current_slot->has_worker_vm = true;
+    cslot->has_worker_vm = true;
     body = tc_worker_vm_body;
   }
 #endif
@@ -9130,7 +9323,7 @@ int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
     if (entry->worker_vm) {
       tc_free_worker_vm(entry->worker_vm);
       entry->worker_vm = nullptr;
-      tc_current_slot->has_worker_vm = false;
+      cslot->has_worker_vm = false;
     }
 #endif
     tc_spawn_pool_unlock();
@@ -9140,12 +9333,13 @@ int tc_spawn_task_create(const char *name, uint16_t stack_kb) {
   return free_idx;
 }
 
-int tc_spawn_task_kill(const char *name) {
+int tc_spawn_task_kill(void *caller_vm, const char *name) {
   if (!name || !name[0]) return -1;
-  if (!tc_current_slot) return -1;
+  TcSlot *cslot = tc_slot_of_vm((TcVM *)caller_vm);
+  if (!cslot) return -1;
   uint8_t sidx = 0xFF;
   for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
-    if (Tinyc->slots[i] == tc_current_slot) { sidx = i; break; }
+    if (Tinyc->slots[i] == cslot) { sidx = i; break; }
   }
   if (sidx == 0xFF) return -1;
 
@@ -9165,12 +9359,13 @@ int tc_spawn_task_kill(const char *name) {
   return found;
 }
 
-int tc_spawn_task_running(const char *name) {
+int tc_spawn_task_running(void *caller_vm, const char *name) {
   if (!name || !name[0]) return 0;
-  if (!tc_current_slot) return 0;
+  TcSlot *cslot = tc_slot_of_vm((TcVM *)caller_vm);
+  if (!cslot) return 0;
   uint8_t sidx = 0xFF;
   for (uint8_t i = 0; i < TC_MAX_VMS; i++) {
-    if (Tinyc->slots[i] == tc_current_slot) { sidx = i; break; }
+    if (Tinyc->slots[i] == cslot) { sidx = i; break; }
   }
   if (sidx == 0xFF) return 0;
 
@@ -9203,7 +9398,9 @@ void tc_spawn_task_cleanup_slot(uint8_t slot_idx) {
   tc_spawn_pool_unlock();
   if (!kills) return;
   // Wait up to ~2 s for tasks to observe the flag and self-delete.
+  tc_loop_job_stopping(true);                      // a worker may be waiting for the loop task (tasmCmd)
   for (int wait = 0; wait < 200; wait++) {
+    tc_loop_job_pump();
     vTaskDelay(pdMS_TO_TICKS(10));
     tc_spawn_pool_lock();
     int still = 0;
@@ -9211,8 +9408,9 @@ void tc_spawn_task_cleanup_slot(uint8_t slot_idx) {
       if (tc_spawn_pool[i].running && tc_spawn_pool[i].slot_idx == slot_idx) still++;
     }
     tc_spawn_pool_unlock();
-    if (!still) return;
+    if (!still) { tc_loop_job_stopping(false); return; }
   }
+  tc_loop_job_stopping(false);
   AddLog(LOG_LEVEL_ERROR, PSTR("TCC: cleanup: %d spawn task(s) still alive on slot %d"), kills, slot_idx);
 }
 
@@ -9279,6 +9477,7 @@ bool Xdrv124(uint32_t function) {
 
   switch (function) {
     case FUNC_LOOP:
+      tc_loop_job_pump();   // tasmCmd/mqttPublish waiting in a slot task (see tc_run_on_loop)
 #ifdef USE_MATTER_C
 #ifdef USE_BINPLUGINS
       mtrc_main_pump();   // plugin: hand over datagrams/calls from other tasks first
@@ -9482,7 +9681,11 @@ bool Xdrv124(uint32_t function) {
         tc_all_callbacks_id(TC_CB_ON_WIFI_DISCONNECT);
       }
       break;
-    case FUNC_MQTT_INIT:
+    case FUNC_MQTT_SUBSCRIBE:
+      // Every (re)connect. FUNC_MQTT_INIT only fires on the first connection after boot
+      // (Mqtt.initial_connection_state), but the broker drops all subscriptions of a
+      // clean-session client on each reconnect -> after the first reconnect the scripts
+      // never received an MQTT message again.
       tc_all_callbacks_id(TC_CB_ON_MQTT_CONNECT);
       tc_mqtt_resubscribe();
       break;
@@ -9521,7 +9724,7 @@ bool Xdrv124(uint32_t function) {
             // 200 ms, bail out and let Tasmota return "Command unknown"
             // — keeps the web server responsive and the user retries.
             if (s->vm_mutex &&
-                xSemaphoreTake(s->vm_mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+                !tc_vm_lock_ms(s->vm_mutex, 200)) {
               tc_busy = true;   // ours, but locked past 200 ms (slot busy) — transient
               continue;
             }

@@ -2006,8 +2006,18 @@ sel &= 0xff;
               break;
           }
           // Initialize the channels
+#ifdef USE_M5STACK_CORE2
+          // M5Stack Core2: the NS4168 amplifier plays the RIGHT I2S slot only, mono data on the left slot is silent.
+          // Mono goes to the right slot (TX only; the RX channel below keeps the default slot mask).
+          i2s_std_slot_mask_t tx_slot_mask_default = std_cfg.slot_cfg.slot_mask;
+          if (channels == I2S_SLOT_MODE_MONO) { std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_RIGHT; }
+#endif  // USE_M5STACK_CORE2
           i2s_channel_init_std_mode((i2s_chan_handle_t)i2cp->txhandle, &std_cfg);
           i2s_channel_enable((i2s_chan_handle_t)i2cp->txhandle);
+#ifdef USE_M5STACK_CORE2
+          std_cfg.slot_cfg.slot_mask = tx_slot_mask_default;
+          Core2AudioPower(true);                  // amplifier enable is AXP192 GPIO2 (SPK_EN), not a GPIO the plugin can switch
+#endif  // USE_M5STACK_CORE2
           if (i2cp->rxhandle) {
             i2s_channel_init_std_mode((i2s_chan_handle_t)i2cp->rxhandle, &std_cfg);
             i2s_channel_enable((i2s_chan_handle_t)i2cp->rxhandle);
@@ -2070,6 +2080,9 @@ sel &= 0xff;
       {
       i2s_channel_disable(chn_handle);
       i2s_del_channel(chn_handle);
+#ifdef USE_M5STACK_CORE2
+      if (!xmode) { Core2AudioPower(false); }   // TX channel gone: amplifier off
+#endif  // USE_M5STACK_CORE2
       //AddLog(LOG_LEVEL_INFO,PSTR("I2S Exit"));
       }
 #endif
@@ -2120,6 +2133,10 @@ sel &= 0xff;
             slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, channels);
             break;
         }
+#ifdef USE_M5STACK_CORE2
+        // M5Stack Core2: mono goes to the right slot (NS4168 plays the right slot only), TX channel only
+        if (!xmode && (channels == I2S_SLOT_MODE_MONO)) { slot_cfg.slot_mask = I2S_STD_SLOT_RIGHT; }
+#endif  // USE_M5STACK_CORE2
         i2s_channel_reconfig_std_slot(chn_handle, &slot_cfg);
       }
 
