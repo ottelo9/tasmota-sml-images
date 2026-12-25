@@ -947,10 +947,15 @@ int32_t script_mdns(char *name, char *mac, char *xtype) {
   }
 
     if (emu_choice == 1) { // ecotracker
+      char mdns_serial[13];
+      for (size_t i = 0; i < sizeof(mdns_serial); i++) {
+        mdns_serial[i] = (char)toupper((unsigned char)mdns_mac[i]);
+        if (mdns_mac[i] == '\0') { break; }
+      }
       MDNS.addService("everhome", "tcp", 80);
-      // everhome TXT
+      // everhome TXT (EcoFlow requires uppercase serial)
       MDNS.addServiceTxt("everhome", "tcp", "ip", NetworkAddress().toString().c_str());
-      MDNS.addServiceTxt("everhome", "tcp", "serial", (const char*)mdns_mac);
+      MDNS.addServiceTxt("everhome", "tcp", "serial", mdns_serial);
       MDNS.addServiceTxt("everhome", "tcp", "productid", "1137");
     } else if (emu_choice == 2) { //shelly
       #define SCRIPT_MDNS_SHELLY_FW_ID "20241011-114455/1.4.4-g6d2a586"
