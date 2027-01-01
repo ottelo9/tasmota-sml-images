@@ -26,6 +26,10 @@
 //#define WIFI_RF_MODE_RF_CAL                // Set RF_MODE to RF_CAL for restart and deepsleep during user_rf_pre_init
 //#define WIFI_RF_PRE_INIT                   // Set RF_MODE to RF_CAL for restart, deepsleep and power on during user_rf_pre_init
 
+#ifdef ESP32
+#include <atomic>
+#endif
+
 #ifndef WIFI_RSSI_THRESHOLD
 #define WIFI_RSSI_THRESHOLD     10         // Difference in dB between current network and scanned network
 #endif
@@ -35,8 +39,12 @@
 #ifndef WIFI_RETRY_SECONDS
 #define WIFI_RETRY_SECONDS      20         // Number of seconds connection to wifi network will retry
 #endif
-#ifndef WIFI_RETRY_RESTART_COUNT
-#define WIFI_RETRY_RESTART_COUNT 100       // Reboot after this many failed WiFi connect cycles; set 0 (in user_config_override.h) to NEVER auto-reboot on WiFi loss. Fork-local: on a power-starved node the reboot only burns energy on cold-boot association while the AP is genuinely gone, and can drop the chip into UART download mode via a marginal power ramp (Hermann/Gantrisch).
+// Fork-local name WIFI_RETRY_RESTART_COUNT (same meaning) still works as an alias in user_config_override.h
+#if defined(WIFI_RETRY_RESTART_COUNT) && !defined(WIFI_MAX_RETRY_RESTART)
+#define WIFI_MAX_RETRY_RESTART WIFI_RETRY_RESTART_COUNT
+#endif
+#ifndef WIFI_MAX_RETRY_RESTART
+#define WIFI_MAX_RETRY_RESTART  100        // Restart after this many failed wifi connect timeouts (1..255), 0 = never restart
 #endif
 
 const uint8_t WIFI_CONFIG_SEC = 180;       // seconds before restart
@@ -409,7 +417,7 @@ void WifiBegin(uint8_t flag, uint8_t channel) {
 #endif
 
 #ifdef USE_WIFI_RANGE_EXTENDER
-  if (WiFi.getMode() != WIFI_AP_STA || !RgxApUp()) {  // Preserve range extender connections (#17103)
+  if ((WiFi.getMode() != WIFI_AP_STA && WiFi.getMode() != WIFI_AP) || !RgxApUp()) {  // Preserve range extender connections (#17103), also its AP alone (Ethernet uplink)
 #endif  // USE_WIFI_RANGE_EXTENDER
 
   WifiMDNSBeforeDisconnect();
@@ -526,16 +534,27 @@ void WifiBegin(uint8_t flag, uint8_t channel) {
  */
 void WifiBeginAfterScan(void)
 {
+#ifdef ESP32
+  static bool not_connected = false;                // Scan was started without a connection
+#endif  // ESP32
   // Not active
   if (0 == Wifi.scan_state) { return; }
   // Init scan when not connected
   if (1 == Wifi.scan_state) {
     memset((void*) &Wifi.bssid, 0, sizeof(Wifi.bssid));
     Wifi.best_network_db = -127;
+#ifdef ESP32
+    // The core keeps reconnecting to the lost AP, and while it is connecting every scan fails without a result
+    WiFi.disconnect();
+    not_connected = true;
+#endif  // ESP32
     Wifi.scan_state = 3;
   }
   // Init scan when connected
   if (2 == Wifi.scan_state) {
+#ifdef ESP32
+    not_connected = false;
+#endif  // ESP32
     uint8_t* bssid = WiFi.BSSID();                  // Get current bssid
     memcpy((void*) &Wifi.bssid, (void*) bssid, sizeof(Wifi.bssid));
     Wifi.best_network_db = WiFi.RSSI();             // Get current rssi and add threshold
@@ -612,11 +631,19 @@ void WifiBeginAfterScan(void)
     }
     Wifi.scan_state = 0;
     // If bssid changed then (re)connect wifi
+    bool reconnect = false;
+#ifdef ESP32
+    reconnect = not_connected;                      // Connecting was stopped for the scan. Nothing found (hidden AP?): try the default AP again
+    not_connected = false;
+#endif  // ESP32
     for (uint32_t i = 0; i < sizeof(Wifi.bssid); i++) {
       if (last_bssid[i] != Wifi.bssid[i]) {
-        WifiBegin(ap, channel);                     // 0 (AP1), 1 (AP2) or 3 (default AP)
+        reconnect = true;
         break;
       }
+    }
+    if (reconnect) {
+      WifiBegin(ap, channel);                       // 0 (AP1), 1 (AP2) or 3 (default AP)
     }
   }
 
@@ -1248,7 +1275,6 @@ void WifiCheckIp(void) {
       case WL_CONNECTED:
         AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_WIFI D_CONNECT_FAILED_NO_IP_ADDRESS));
         Wifi.status = 0;
-        Wifi.retry = Wifi.retry_init;
         break;
       case WL_NO_SSID_AVAIL:
         AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_WIFI D_CONNECT_FAILED_AP_NOT_REACHED));
@@ -1279,9 +1305,8 @@ void WifiCheckIp(void) {
           AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_WIFI D_CONNECT_FAILED_AP_TIMEOUT));
           Settings->wifi_channel = 0;  // Disable stored AP
           Wifi.max_retry++;
-          // Fork-local: WIFI_RETRY_RESTART_COUNT (default 100 = upstream) gates the
-          // auto-reboot on prolonged WiFi loss; 0 disables it entirely.
-          if (WIFI_RETRY_RESTART_COUNT && (WIFI_RETRY_RESTART_COUNT == Wifi.max_retry)) {  // Restart after N * (WIFI_RETRY_OFFSET_SEC + MAC) / 2 seconds
+          if (WIFI_MAX_RETRY_RESTART && (WIFI_WAIT != Settings->sta_config) &&  // WifiConfig 5 waits without a restart
+              (WIFI_MAX_RETRY_RESTART == Wifi.max_retry)) {  // Restart after WIFI_MAX_RETRY_RESTART * (WIFI_RETRY_OFFSET_SEC + MAC) / 2 seconds
             TasmotaGlobal.restart_flag = 2;
           }
         } else {
@@ -1297,7 +1322,7 @@ void WifiCheckIp(void) {
     if (Wifi.retry) {
       if ((Settings->flag3.use_wifi_scan) &&  // SetOption56 - Scan wifi network at restart for configured AP's
           (!strlen(SettingsText(SET_APBSSID1 + Settings->sta_active)))) {  // No BSSID
-        if (Wifi.retry_init == Wifi.retry) {
+        if ((Wifi.retry_init == Wifi.retry) && !Wifi.scan_state) {  // Do not restart a scan that is still running
           Wifi.scan_state = 1;    // Select scanned SSID
         }
       } else {
@@ -1550,6 +1575,7 @@ RF_PRE_INIT()
  * other parts of the code.
  */
 void WifiEnable(void) {
+  Wifi.retry = Wifi.retry_init;
   Wifi.counter = 1;
 }
 
@@ -1707,6 +1733,42 @@ void WifiShutdown(bool option) {
   delay(100);                 // Flush anything in the network buffers.
 }
 
+// Wifi 0 / SetOption95 0 requested, WifiDisable() must turn the radio off
+static bool wifi_disable_pending = false;
+
+/**
+ * Sets network_wifi on user request (Wifi 0/1, SetOption95 0/1)
+ *
+ * Switching WiFi off makes the next WifiDisable() turn the radio off even if
+ * wifi_down is already set (initial connect, recovery or WifiManager).
+ * A TasMesh node keeps the radio for ESP-NOW.
+ */
+void WifiSetNetworkEnabled(bool enabled) {
+  if (enabled) {
+    wifi_disable_pending = false;
+  } else if (Settings->flag4.network_wifi) {
+    wifi_disable_pending = true;
+#ifdef USE_TASMESH
+    if (MESHroleNode()) { wifi_disable_pending = false; }  // ESP-NOW mesh owns the radio
+#endif  // USE_TASMESH
+  }
+  Settings->flag4.network_wifi = enabled;
+}
+
+/**
+ * Switches network WiFi off but keeps the radio on for ESP-NOW
+ *
+ * Cancels any pending shutdown so WifiDisable() leaves the radio mode untouched.
+ */
+void WifiHandOverToEspNow(void) {
+  Settings->flag4.network_wifi = 0;
+  wifi_disable_pending = false;
+}
+
+bool WifiDisablePending(void) {
+  return wifi_disable_pending;
+}
+
 /**
  * Completely disables WiFi functionality
  * 
@@ -1720,7 +1782,8 @@ void WifiShutdown(bool option) {
  * re-enabled. This is useful for power saving or when WiFi is not needed.
  */
 void WifiDisable(void) {
-  if (!TasmotaGlobal.global_state.wifi_down) {
+  if (!TasmotaGlobal.global_state.wifi_down ||
+      (wifi_disable_pending && (WiFi.getMode() != WIFI_OFF))) {
 #ifdef USE_WEBSERVER
     // Close the webserver listening socket BEFORE WiFi teardown.
     // WifiShutdown() contains delay() calls that yield to the RTOS,
@@ -1754,6 +1817,7 @@ void WifiDisable(void) {
     Wifi.last_event = UpTime();
   }
   TasmotaGlobal.global_state.wifi_down = 1;
+  wifi_disable_pending = false;
 }
 
 /**
@@ -2006,6 +2070,28 @@ bool WifiDnsPresent(const char* aHostname) {
   return WifiHostByName(aHostname, aResult);
 }
 
+uint64_t WifiGetNtp(void);
+
+#ifdef ESP32
+/*********************************************************************************************\
+ * Run the NTP request in a short-lived task so DNS lookups and the wait for a reply (up to
+ * a second per attempt) do not stall the main loop. The result is handed back to the main
+ * loop, which does all RTC updates.
+\*********************************************************************************************/
+
+struct {
+  std::atomic<bool> running{false};             // A request task is active
+  std::atomic<bool> done{false};                // The task has finished, result is valid
+  uint64_t nanos = 0;                           // Result, written before done is set
+} WifiNtpAsync;
+
+void WifiNtpTask(void *pvParameters) {
+  WifiNtpAsync.nanos = WifiGetNtp();
+  WifiNtpAsync.done.store(true, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+#endif  // ESP32
+
 /**
  * Periodically polls NTP servers to synchronize device time
  * 
@@ -2015,7 +2101,8 @@ bool WifiDnsPresent(const char* aHostname) {
  *    - Hourly sync attempts thereafter
  *    - Forced sync requests via TasmotaGlobal.ntp_force_sync
  * 
- * 2. Calls WifiGetNtp() to retrieve the current time from NTP servers
+ * 2. Calls WifiGetNtp() to retrieve the current time from NTP servers (on ESP32 from a
+ *    short-lived task, so the main loop is not blocked while waiting for a reply)
  * 
  * 3. Updates the RTC time if a valid time is received
  * 
@@ -2029,6 +2116,33 @@ bool WifiDnsPresent(const char* aHostname) {
 void WifiPollNtp() {
   static uint8_t ntp_sync_minute = 0;
   static uint32_t ntp_run_time = 0;
+  static uint32_t ntp_start_time = 0;
+
+  // Process the outcome of an NTP request, either direct or from the request task
+  auto ntp_result = [&](uint64_t ntp_nanos) {
+    uint32_t ntp_time = ntp_nanos / 1000000000;
+    ntp_run_time = (millis() - ntp_start_time) / 1000;
+//    AddLog(LOG_LEVEL_DEBUG, PSTR("NTP: Runtime %d"), ntp_run_time);
+    if (ntp_run_time < 5) { ntp_run_time = 0; }  // DNS timeout is around 10s
+
+    if (ntp_time > START_VALID_TIME) {
+      Rtc.utc_time = ntp_time;
+      Rtc.nanos = ntp_nanos % 1000000000;
+      ntp_sync_minute = 60;             // Sync so block further requests
+      RtcSync("NTP");
+    } else {
+      ntp_sync_minute++;                // Try again in next minute
+    }
+  };
+
+#ifdef ESP32
+  if (WifiNtpAsync.done.load(std::memory_order_acquire)) {
+    WifiNtpAsync.done.store(false, std::memory_order_relaxed);
+    WifiNtpAsync.running.store(false, std::memory_order_relaxed);
+    if (!Rtc.user_time_entry) { ntp_result(WifiNtpAsync.nanos); }
+  }
+  if (WifiNtpAsync.running.load(std::memory_order_relaxed)) { return; }  // Request in progress
+#endif  // ESP32
 
   if (TasmotaGlobal.global_state.network_down || Rtc.user_time_entry) { return; }
 
@@ -2046,21 +2160,16 @@ void WifiPollNtp() {
     TasmotaGlobal.ntp_force_sync = false;
 
     AddLog(LOG_LEVEL_DEBUG_MORE, PSTR("NTP: Sync time..."));
-    ntp_run_time = millis();
-    uint64_t ntp_nanos = WifiGetNtp();
-    uint32_t ntp_time = ntp_nanos / 1000000000;
-    ntp_run_time = (millis() - ntp_run_time) / 1000;
-//    AddLog(LOG_LEVEL_DEBUG, PSTR("NTP: Runtime %d"), ntp_run_time);
-    if (ntp_run_time < 5) { ntp_run_time = 0; }  // DNS timeout is around 10s
-
-    if (ntp_time > START_VALID_TIME) {
-      Rtc.utc_time = ntp_time;
-      Rtc.nanos = ntp_nanos % 1000000000;
-      ntp_sync_minute = 60;             // Sync so block further requests
-      RtcSync("NTP");
-    } else {
-      ntp_sync_minute++;                // Try again in next minute
+    ntp_start_time = millis();
+#ifdef ESP32
+    WifiNtpAsync.done.store(false, std::memory_order_relaxed);
+    WifiNtpAsync.running.store(true, std::memory_order_relaxed);
+    if (pdPASS == xTaskCreate(WifiNtpTask, "NTP", 6 * 1024, nullptr, tskIDLE_PRIORITY + 1, nullptr)) {
+      return;                           // Result is processed on a later call
     }
+    WifiNtpAsync.running.store(false, std::memory_order_relaxed);  // No task, fall back to a blocking request
+#endif  // ESP32
+    ntp_result(WifiGetNtp());
   }
 }
 

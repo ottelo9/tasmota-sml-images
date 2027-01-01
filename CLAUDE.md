@@ -18,7 +18,7 @@ base.
 | `tasmota/`, `lib/` | overlay files (`git ls-files` is the current list) |
 | `platformio_tasmota_cenv.ini` | envs per chip and variant |
 | `tasmota/user_config_override.h` | feature selection |
-| `make_tasmota_zips_extended.sh` | packs the release ZIPs |
+| `make_release.sh` | packs the release ZIPs |
 | `ota_firmware/` | binaries for OTA, tracked |
 | `gemu2015 Repo Update.txt` | which fork commit the overlays were taken from |
 
@@ -45,7 +45,7 @@ IDE. ESP8266 builds are `_tas` only.
 
    A wrong entry makes the next diff silently miss or repeat files.
 
-4. **Platform:** the one of the Tasmota base (16.0.0.7: `2026.11.51`, esp8266
+4. **Platform:** the one of the Tasmota base (16.1.0.1: `2026.12.50`; 16.0.0.7 had `2026.11.51`, esp8266
    `2026.11.00`, PlatformIO Core >= 6.2.0), no own `platformio_tasmota32.ini`. Anything older than IDF 5.5 breaks the
    envs with Ethernet: `ETH_CMD_S_ALL_MULTICAST` in `xdrv_124_tinyc_vm.h`.
 5. **`[bt_off]`** (`custom_sdkconfig`, Bluetooth out of the SDK) in every env
@@ -82,8 +82,8 @@ not copy gemu's `src/` or the other `test/` files on an adoption.
   writes `Settings->eth_type = 0` instead of `ETH_PHY_LAN8720` — since IDF 5.4
   `ETH_PHY_GENERIC` comes first, so `ETH_PHY_LAN8720` is 1 = TLK110/IP101 in
   Tasmota's index (no Ethernet, `EthType` back to 1 on every boot, images
-  issue #68). Upstream `development` still had it on 28.11.2026. Drop this
-  overlay only when the Tasmota base contains both fixes.
+  issue #68). Fixed upstream in 16.1.0.1 (`eth_type = 0` there too), so since 01.01.2027
+  the overlay is a plain gemu copy again.
 
 ## Marsrelay (own driver, not from gemu)
 
@@ -110,12 +110,13 @@ version (`// @version: YYYYMMDD_HHMM`, .tcb header TLV 3, `"version"` in
 index.json) and the 🔄 update button. tasmota-sml-script's build.html derives
 the version from `sml_vers`.
 
-## Tasmota base: 16.0.0.7 (arendst development at gemu's merge-base)
+## Tasmota base: 16.1.0.1 (arendst development at gemu's merge-base)
 
 Since 30.11.2026 the base is NOT a release: it is arendst `development` at exactly the
-commit gemu merged last (`4b7991798`, 28.11.2026, version 16.0.0.7; copy in
-`E:\Tasmota-16.0.0.7`, made with `git -C <fork> archive 4b7991798`; in the VM
-`~/Tasmota-16.0.0.7`). Base and gemu's fork match, so every gemu overlay is a
+commit gemu merged last. Since 01.01.2027 `f65945e25` (27.12.2026, version 16.1.0.1,
+gemu's merge `9b601aeeb`; in the VM `~/Tasmota-16.1.0.1`, from the GitHub ZIP of that
+commit). Before: `4b7991798` (28.11.2026, 16.0.0.7). The release tag v16.1.0 (17.12.) is
+NOT the base - 97 files in `tasmota/` differ from 16.1.0.1. Base and gemu's fork match, so every gemu overlay is a
 **plain copy** of gemu's file - no 3-way merges, upstream fixes come with the base
 (the 16.0.0 base needed backports of #25335 and GHSA-mqvf and lacked GHSA-cv25 and
 GHSA-v6w4). The old 16.0.0
@@ -133,8 +134,10 @@ Ours on top of gemu's files (re-check on every adoption):
   `HandleUploadDone` (`upload_file_type` copied and reset first, 2c2a28cae). Plus
   our footer (`HTTP_END` with build date, `WSContentStop`). Built with
   `ws_build2.mjs`-style hunk reverts: diff U -> G, revert only those hunks.
-- `xdrv_82_esp32_ethernet.ino`: WT32-ETH01 `Settings->eth_type = 0` (see Backports).
-- `tasmota.ino` (gemu does not change it): upstream file with `image_name[64]`.
+- `xdrv_82_esp32_ethernet.ino`: plain gemu copy since 16.1.0.1 (upstream has the WT32 fix).
+- `xdrv_79_esp32_ble.ino`: plain gemu copy since 16.1.0.1 (his BLE-restart changes, needed by
+  `xdrv_79_tinyc_ble_glue.ino`; the images build without BT anyway).
+- `tasmota.ino`: gemu's file (eBUS safeboot block, only with `SAFEBOOT_EBUS_TX_IDLE_GPIO`) with `image_name[64]`.
 Not taken from gemu: `platformio_tasmota32.ini` (his Berry/LVGL lib_ignore and
 build tweaks; our envs have their own), `boards/esp32c6cdc.json` (no env uses it),
 `xdrv_127_espsdr.ino` (ESP-SDR, only with `-DUSE_ESP_SDR`), and Theo's ESP32-S31
@@ -144,7 +147,7 @@ belongs to upstream after our base and touches no chip we build.
 
 - `sort_firmware.py` (post-script, last in `tasmota_ottelo_base` and `[ottelo_esp8266]`):
   moves `<env>.bin` / `.factory.bin` / `.bin.gz` from `build_output/firmware/` into
-  `ESP32/` or `ESP8266/` below it. `make_tasmota_zips_extended.sh` looks there, in the
+  `ESP32/` or `ESP8266/` below it. `make_release.sh` looks there, in the
   other one and in the folder itself (`find_fw`), and zips with `-j` (no folders in the ZIP).
 - `safeboot_alias.py` (pre-script in `tasmota_ottelo_base`): `post_esp32.py`
   wants `<variants_dir>/<env name>-safeboot.bin` for the `.factory.bin` and

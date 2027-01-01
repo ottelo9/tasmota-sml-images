@@ -5143,9 +5143,11 @@ next_line:
   // initialize hardware
   typedef void (*function)();
   uint8_t cindex = 0;
-  // preloud counters
+  // RtcSettings.pulse_counter[] is the live count and is NOT reloaded from Settings
+  // here: Settings only gets it at midnight and before a regular restart, so a reload
+  // after a crash or watchdog reset dropped all pulses since then. After a power loss
+  // the core has already filled RtcSettings from Settings (RtcSettingsSave).
   for (uint8_t i = 0; i < MAX_COUNTERS; i++) {
-      RtcSettings.pulse_counter[i] = Settings->pulse_counter[i];
       sml_counters[i].sml_cnt_last_ts = millis();
   }
 
@@ -5177,7 +5179,6 @@ next_line:
             sml_counters[cindex].sml_counter_ltime = millis();
           }
 
-          RtcSettings.pulse_counter[cindex] = Settings->pulse_counter[cindex];
           InjektCounterValue(meters, RtcSettings.pulse_counter[cindex], 0.0);
           cindex++;
         }

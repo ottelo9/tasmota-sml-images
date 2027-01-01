@@ -7182,6 +7182,10 @@ static void HandleTinyCWebOn(uint8_t handler_num) {
   if (!Tinyc) { Webserver->send(503, "text/plain", "TinyC not ready"); return; }
   // The program that registered this URL answers it (webOn(n, url) from slot 2 used to call slot 0).
   uint8_t hidx = handler_num - 1;
+  // webOn(n, url, 1): same access check as the core's own pages. First of all, so that without a login
+  // not even "busy" or "not ready" tells anything and the script never runs.
+  bool need_auth = (Tinyc->web_handler_flags[hidx] & TC_WEBON_AUTH);
+  if (need_auth && !tc_check_access()) { return; }
   TcSlot *s = Tinyc->slots[Tinyc->web_handler_slot[hidx] < TC_MAX_VMS ? Tinyc->web_handler_slot[hidx] : 0];
   if (!s || !s->loaded || s->vm.error != TC_OK) {     // truly fatal
     Webserver->send(503, "text/plain", "TinyC not ready");
@@ -7205,6 +7209,7 @@ static void HandleTinyCWebOn(uint8_t handler_num) {
   Tinyc->current_web_handler = Tinyc->web_handler_num[hidx];   // the program's own number
   Tinyc->web_content_begun   = 0;
   Tinyc->web_raw_active      = 0;
+  Tinyc->web_no_cors         = need_auth;
   // A webOn handler serves a whole page of its own, so WebChart() has to start
   // from scratch here as well -- see tc_chart_response_reset().
   tc_chart_response_reset();
@@ -7235,10 +7240,11 @@ static void HandleTinyCWebOn(uint8_t handler_num) {
     // response so scripts that register an endpoint without producing
     // content (rare but legitimate, e.g. side-effect-only triggers)
     // don't regress to "client gets nothing on the wire".
-    TCSendCORS("GET, POST, OPTIONS");
+    if (!need_auth) TCSendCORS("GET, POST, OPTIONS");
     WSContentBegin(200, CT_HTML);
     WSContentEnd();
   }
+  Tinyc->web_no_cors = 0;
   Tinyc->current_web_handler = 0;
 }
 

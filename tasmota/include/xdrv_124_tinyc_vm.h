@@ -143,6 +143,9 @@ static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
 // TCP_KEEPINTVL, TCP_KEEPCNT, SO_KEEPALIVE). lwip/sockets.h pulls in
 // setsockopt and the IPPROTO_*/SOL_SOCKET/SO_*/TCP_* macros transitively.
 #include <lwip/sockets.h>
+#include <lwip/netif.h>
+#include <lwip/igmp.h>            // igmp_report_groups(), see tc_mcast_report()
+#include "esp_netif.h"            // esp_netif_tcpip_exec()
 // 1.6.6 — `udp(10, mcast_ip)` no longer uses the raw LwIP IGMP API.
 // The 1.6.1-shipped raw-`igmp_leavegroup()` path was returning ERR_OK
 // but multicast packets kept arriving (Andreas A/B test 15.05.) because
@@ -152,7 +155,7 @@ static inline int tc_crypto_md5(const uint8_t *in, size_t len, uint8_t *out) {
 // cleared the first. Replacement is `NetworkUDP::stop()` (which calls
 // `setsockopt(IP_DROP_MEMBERSHIP)` on the underlying fd, atomically
 // clearing both layers) followed by re-`begin(port)` for the unicast
-// listener — see case 10 below. `<lwip/igmp.h>` no longer needed.
+// listener — see case 10 below.
 // Native TWAI (CAN-bus) driver for the SYS_TWAI_* syscalls (380..386).
 // Same header xsns_53_sml.ino uses; provides twai_message_t, the timing
 // preset macros TWAI_TIMING_CONFIG_*, twai_general_config_t, and the
@@ -458,13 +461,13 @@ extern uint16_t tc_vm_stack_bytes;
 #include "xdrv_124_tinyc_espnow.h"   // ESP-NOW (USE_TINYC_ESPNOW): espnowBegin/Key/Peer/Send/Available/Recv/Rssi/End
 #include "xdrv_124_tinyc_pcnt.h"     // hardware pulse counter with glitch filter (USE_TINYC_PCNT, ESP32 PCNT): pcntBegin/Read/Clear/End
 
-#define TC_SYSCALL_ABI     36    // V36: bleAdvRaw/bleAdvBusy (581-582). V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
+#define TC_SYSCALL_ABI     37    // V37: webOn(n, url, flags). V36: bleAdvRaw/bleAdvBusy (581-582). V35: pcnt* hardware pulse counter (577-580). V34: ESP-NOW (569-576). V33: sensorGetNaN/isNan (567-568). V32: FTP client (556-566). Every ABI step is listed in tasmota/tinyc/CHANGELOG.md
 extern uint32_t Touch_Status(int32_t sel);   // xdrv_55_touch: 0=pressed,1=x,2=y, -1/-2=raw (SYS_TOUCH_GET); declared even on no-touch builds (call is guarded)
 // When bumping TC_RELEASE or TC_SYSCALL_ABI, add the entry to tasmota/tinyc/CHANGELOG.md
 // (and to its ABI table) -- the release text is taken from there. Keep these comments short.
 // The IDE banner takes TC_RELEASE automatically (idesrc/bundle.py fills
 // __TC_RELEASE__ in index.html) -- rebundle the IDE after a bump.
-#define TC_RELEASE         "1.6.90"     // release notes: tasmota/tinyc/CHANGELOG.md
+#define TC_RELEASE         "1.6.92"     // release notes: tasmota/tinyc/CHANGELOG.md
 
 // Default malloc() PSRAM limit on every PSRAM build (TinyCPsram). The framework
 // bakes CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL = 4096 into its heap: every malloc()
@@ -2169,6 +2172,8 @@ struct TINYC {
   // the internal handler, web_handler_num[] the n the script sees from webHandler(), web_handler_slot[] who is called.
   uint8_t  web_handler_slot[TC_MAX_WEB_HANDLERS];
   uint8_t  web_handler_num[TC_MAX_WEB_HANDLERS];
+  uint8_t  web_handler_flags[TC_MAX_WEB_HANDLERS];   // third argument of webOn(), TC_WEBON_AUTH
+  uint8_t  web_no_cors;                              // set while a TC_WEBON_AUTH page is answered: no Access-Control-Allow-Origin
   uint8_t  current_web_handler;   // handler number (the script's own n) during WebOn callback
   // Per-request state for HandleTinyCWebOn. web_content_begun: set the first
   // time webSend() runs inside a WebOn callback — triggers lazy WSContentBegin
@@ -3138,6 +3143,7 @@ static void tc_send_response(const char *buf, int len) {
 }
 #ifdef USE_WEBSERVER
 extern void TCSendCORS(const char *methods_ram);  // defined in xdrv_124_tinyc.ino
+#define TC_WEBON_AUTH  0x01   // webOn(n, url, 1): web password + referer check like the core pages, no CORS header
 
 // Lazy WSContentBegin: triggered on the first webSend()/webSendStr()/etc
 // call inside a WebOn callback. Allows raw-mode handlers (those that
@@ -3158,7 +3164,7 @@ extern void TCSendCORS(const char *methods_ram);  // defined in xdrv_124_tinyc.i
 static inline void tc_web_lazy_begin(void) {
   if (Tinyc && Tinyc->current_web_handler > 0 &&
       !Tinyc->web_content_begun && !Tinyc->web_raw_active) {
-    TCSendCORS("GET, POST, OPTIONS");
+    if (!Tinyc->web_no_cors) { TCSendCORS("GET, POST, OPTIONS"); }
     WSContentBegin(200, CT_HTML);
     Tinyc->web_content_begun = 1;
   }
@@ -3666,8 +3672,41 @@ static int tc_udp_rxfd = -1;
 static uint32_t tc_udp_dup_ms = 0;
 static uint16_t tc_udp_dup_len = 0;
 static uint32_t tc_udp_dup_hash = 0;
+// ── Rejoin a multicast group WITHOUT leaving it ──
+// Closing the last socket of a group sends an IGMP leave. Some access points / repeaters then stop forwarding the group for OTHER listeners as
+// well, for seconds, until one of those reports again (measured by Andreas 24.12.2026: up to 12 s without data on another ESP). lwIP counts the
+// members of a group: a second, unbound socket that joins BEFORE the old one closes keeps the count above 0, so no leave is sent. Being unbound
+// it receives nothing and queues nothing.
+static int tc_mcast_hold(uint32_t group) {        // group in network byte order; -1 = failed (then the rejoin leaves first, as before)
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  struct ip_mreq m;
+  m.imr_multiaddr.s_addr = group;
+  m.imr_interface.s_addr = htonl(INADDR_ANY);
+  if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof(m)) != 0) { close(fd); return -1; }
+  return fd;
+}
+// A join of a group that is still held sends no report, so an access point that forgot this device would not learn about it: report again.
+static esp_err_t tc_mcast_report_cb(void *ctx) {
+  struct netif *ni;
+  NETIF_FOREACH(ni) {
+    if (netif_is_up(ni) && (ni->flags & NETIF_FLAG_IGMP)) igmp_report_groups(ni);
+  }
+  return ESP_OK;
+}
+static void tc_mcast_report(void) { esp_netif_tcpip_exec(tc_mcast_report_cb, nullptr); }   // must run in the TCP/IP task
+
+static int tc_udp_holdfd = -1;           // keeps 239.255.255.250 while the receive socket is closed for a moment
+static void tc_udp_hold_release(void) {
+  if (tc_udp_holdfd >= 0) { close(tc_udp_holdfd); tc_udp_holdfd = -1; }
+}
+// Closes the receive socket but STAYS in the group (pause, watchdog, re-init). tc_udp_rx_open() or tc_udp_hold_release() ends that.
 static void tc_udp_rx_close(void) {
-  if (tc_udp_rxfd >= 0) { close(tc_udp_rxfd); tc_udp_rxfd = -1; }
+  if (tc_udp_rxfd >= 0) {
+    if (tc_udp_holdfd < 0) tc_udp_holdfd = tc_mcast_hold(htonl(0xEFFFFFFA));
+    close(tc_udp_rxfd);
+    tc_udp_rxfd = -1;
+  }
 }
 static bool tc_udp_rx_open(void) {
   tc_udp_rx_close();
@@ -3686,6 +3725,7 @@ static bool tc_udp_rx_open(void) {
   if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof(m)) != 0) { close(fd); return false; }
   fcntl(fd, F_SETFL, O_NONBLOCK);
   tc_udp_rxfd = fd;
+  tc_udp_hold_release();                          // the new socket is a member now
   return true;
 }
 // Next datagram into buf (NUL-terminated), 0 when none. Twins are skipped.
@@ -3758,6 +3798,7 @@ static int tc_b64url_decode(const char *in, unsigned char *out, size_t outcap, s
 // platforms. It stood inside the outer ESP32 block above, so the ESP8266 build
 // never saw it.
 static inline void tc_udp_rx_close(void) {}
+static inline void tc_udp_hold_release(void) {}
 #endif
 
 /*********************************************************************************************\
@@ -4705,6 +4746,24 @@ static void tc_udp_init(void) {
   }
 }
 
+// (Re)join a multicast group on the general-purpose port. When the port is in that group already, the membership survives the rebuild.
+static bool tc_udp_port_join(IPAddress mcast, uint16_t port) {
+#ifdef ESP8266
+  Tinyc->udp_port.stop();                          // sends no IGMP leave there
+  return Tinyc->udp_port.beginMulticast(WiFi.localIP(), mcast, port);
+#else
+  int hold = -1;
+  if (Tinyc->udp_port_open && Tinyc->udp_port_mcast == mcast) hold = tc_mcast_hold((uint32_t)mcast);
+  Tinyc->udp_port.stop();
+  bool ok = Tinyc->udp_port.beginMulticast(mcast, port);
+  if (hold >= 0) {
+    close(hold);
+    if (ok) tc_mcast_report();
+  }
+  return ok;
+#endif
+}
+
 // Close the general-purpose UDP port (udp(0, port) / udp(9, group, port)).
 static void tc_udp_port_close(void) {
   if (!Tinyc || !Tinyc->udp_port_open) return;
@@ -4726,6 +4785,7 @@ static void tc_udp_stop(void *stopping_slot = nullptr) {
     tc_udp_rx_close();
     Tinyc->udp_connected = false;
   }
+  tc_udp_hold_release();                           // nobody listens any more: now leave the group
   tc_udp_free_arrays();
   Tinyc->udp_used = false;
   // Stop general-purpose UDP port -- but only when it is this slot's (or nobody's)
@@ -4815,6 +4875,9 @@ static void tc_udp_poll(void) {
       tc_udp_rx_close();
       Tinyc->udp_connected = false;
       tc_udp_init();  // immediately reconnect
+#ifdef ESP32
+      if (Tinyc->udp_connected) tc_mcast_report();
+#endif
       return;
     }
   }
@@ -5601,7 +5664,7 @@ static void tc_serial_close(int h) {
 #endif
     tc_serial_pins[h][0] = -1;
     tc_serial_pins[h][1] = -1;
-    AddLog(LOG_LEVEL_INFO, PSTR("TCC: serial port %d closed"), h);
+    AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: serial port %d closed"), h);
   }
 }
 
@@ -8369,7 +8432,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
 #endif
           tc_serial_pins[slot][0] = (int16_t)rxpin;
           tc_serial_pins[slot][1] = (int16_t)txpin;
-          AddLog(LOG_LEVEL_INFO, PSTR("TCC: serial[%d] opened rx=%d tx=%d baud=%d cfg=%d buf=%d hw=%d rxfifo=10"),
+          AddLog(LOG_LEVEL_DEBUG, PSTR("TCC: serial[%d] opened rx=%d tx=%d baud=%d cfg=%d buf=%d hw=%d rxfifo=10"),
                  slot, rxpin, txpin, baud, config, bufsize, tc_serial_ports[slot]->hardwareSerial());
           TC_PUSH(vm, slot);
         } else {
@@ -10940,14 +11003,10 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
                 AddLog(LOG_LEVEL_INFO, PSTR("TCC: UDP port %d rx timeout (%ds) — resetting"),
                        Tinyc->udp_port_num, Tinyc->udp_port_timeout);
                 uint16_t saved_port = Tinyc->udp_port_num;
-                Tinyc->udp_port.stop();
                 if ((uint32_t)Tinyc->udp_port_mcast != 0) {
-#ifdef ESP8266
-                  Tinyc->udp_port.beginMulticast(WiFi.localIP(), Tinyc->udp_port_mcast, saved_port);
-#else
-                  Tinyc->udp_port.beginMulticast(Tinyc->udp_port_mcast, saved_port);
-#endif
+                  tc_udp_port_join(Tinyc->udp_port_mcast, saved_port);
                 } else {
+                  Tinyc->udp_port.stop();
                   Tinyc->udp_port.begin(saved_port);
                 }
                 Tinyc->udp_port_last_rx = millis();
@@ -11120,12 +11179,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           // No multicast join before WiFi — beginMulticast() on a dead stack at early
           // boot corrupts the heap + boot-loops an autoexec slot.
           if (TasmotaGlobal.global_state.network_down) { TC_PUSH(vm, 0); break; }
-          Tinyc->udp_port.stop();
-#ifdef ESP8266
-          bool ok = Tinyc->udp_port.beginMulticast(WiFi.localIP(), mcast, (uint16_t)port);
-#else
-          bool ok = Tinyc->udp_port.beginMulticast(mcast, (uint16_t)port);
-#endif
+          bool ok = tc_udp_port_join(mcast, (uint16_t)port);
           if (ok) {
             Tinyc->udp_port_num = (uint16_t)port;
             Tinyc->udp_port_open = true;
@@ -13960,7 +14014,9 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
     case SYS_WEB_ON: {
       // Register custom web endpoint: webOn(handler_num, "/url/path")
       int32_t ci = TC_POP(vm);   // url const index
-      int32_t hn = TC_POP(vm);   // handler number (1..TC_MAX_WEB_HANDLERS)
+      int32_t hn = TC_POP(vm);   // handler number (1..TC_MAX_WEB_HANDLERS), flags of webOn(n, url, flags) in bits 8..15 (ABI 37)
+      uint8_t hflags = 0;
+      if (hn > 0) { hflags = (hn >> 8) & 0xFF; hn &= 0xFF; }
       const char *url = tc_get_const_str(vm, ci);
 #ifdef USE_WEBSERVER
       if (url && Tinyc && hn >= 1 && hn <= TC_MAX_WEB_HANDLERS) {
@@ -13984,6 +14040,7 @@ static int tc_syscall_impl(TcVM *vm, uint16_t id) {
           strlcpy(Tinyc->web_handler_url[e], url, sizeof(Tinyc->web_handler_url[0]));
           Tinyc->web_handler_slot[e] = own_si;
           Tinyc->web_handler_num[e]  = (uint8_t)hn;
+          Tinyc->web_handler_flags[e] = hflags;      // always written: a re-registration without the flag opens the page again
           if (e + 1 > Tinyc->web_handler_count) Tinyc->web_handler_count = e + 1;
           if (Webserver) {
             Webserver->on(Tinyc->web_handler_url[e], TinyCWebOnHandlers[e]);

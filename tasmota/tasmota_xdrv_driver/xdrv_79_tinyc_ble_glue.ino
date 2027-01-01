@@ -208,11 +208,88 @@ void tc_ble_spp_target(const uint8_t *mac, int addrtype, const char *svc) {
   strlcpy(tc_spp.svc, svc ? svc : "", sizeof(tc_spp.svc));
 }
 
+// tc_spp_client is used by the VM task, but a BLE restart (BLE task) has to delete it.
+// This lock keeps the two apart; take it with a timeout, never forever.
+static SemaphoreHandle_t tc_spp_lock(void) {
+  static StaticSemaphore_t buf;
+  static SemaphoreHandle_t lock = xSemaphoreCreateMutexStatic(&buf);
+  return lock;
+}
+static volatile uint8_t tc_spp_fails = 0;   // failed connects in a row
+
+// Number of the MTU request that was answered last (see below). A number, not a flag: the
+// late answer of an earlier, given-up request must not count for the next one.
+static volatile uint32_t tc_spp_mtu_done = 0;
+
+// Connect WITHOUT the library's own MTU exchange, then do that exchange here.
+// Some peers (Vgate iCar Pro 2S, #147) ask for the MTU themselves right after the link is
+// up. The exchange is then already done, ble_gattc_exchange_mtu() returns
+// BLE_HS_EALREADY (2), and NimBLEClient::connect() (2.3.3) reports a failed connect
+// although the link stands. A missing MTU exchange is no reason to drop a link: the
+// default of 23 works too, tc_ble_spp_write() splits at the negotiated MTU.
+static bool tc_ble_link_up(void *client, const uint8_t *mac, int addrtype) {
+  NimBLEClient *c = (NimBLEClient *)client;   // void*: see the prototype warning on top
+  // Stop the running scan at the radio, else the connect loses the race (see below).
+  ble_gap_disc_cancel();
+  vTaskDelay(pdMS_TO_TICKS(60));
+  // No adverts arrive while we connect. Do not let the "no adverts
+  // for 120 s" watchdog restart BLE in the middle of that -- but only for the first few
+  // tries, so that it can still revive a stack that is really stuck.
+  if (tc_spp_fails < 5) { BLE_ESP32::BLEScanLastAdvertismentAt = esp_timer_get_time(); }
+  // The library waits 30 s by default. The VM is locked all that time, and with it the web
+  // page and the console. A peer that is there answers within a second or two.
+  c->setConnectTimeout(5000);
+  NimBLEAddress addr(mac, (uint8_t)addrtype);
+  bool ok = c->connect(addr, true, false, false);
+  // Re-allow scanning, only by clearing the flag (see below).
+  BLE_ESP32::BLERunningScan = 0;
+  if (!ok) { return false; }
+  // Do not go on before the MTU is settled on BOTH sides: every MTU event of this link
+  // wakes whatever the client is waiting for, so one that comes during the service
+  // discovery ends that wait too early, and the discovery then writes into a stack frame
+  // that is gone. So wait for the answer to our own request, then a moment longer for a
+  // request of the peer.
+  static uint32_t nr = 0;
+  nr++;
+  int rc = ble_gattc_exchange_mtu(c->getConnHandle(),
+    [](uint16_t, const struct ble_gatt_error *, uint16_t, void *arg) -> int {
+      tc_spp_mtu_done = (uint32_t)(uintptr_t)arg;
+      return 0;
+    }, (void *)(uintptr_t)nr);
+  if (rc == 0) {
+    for (int i = 0; i < 80 && c->isConnected() && tc_spp_mtu_done != nr; i++) {
+      vTaskDelay(pdMS_TO_TICKS(25));
+    }
+  }
+  vTaskDelay(pdMS_TO_TICKS(300));
+  AddLog(LOG_LEVEL_DEBUG, PSTR("BLE: SPP link up, MTU %d (request rc=%d)"), c->getMTU(), rc);
+  return c->isConnected();
+}
+
+// BLE task, just before NimBLEDevice::deinit(true): that call deletes every client, or, if
+// one is still connected, leaves it "connected" for good (disconnect() then fails with
+// rc=20 forever). So close and delete ours while the host is still alive.
+void tc_ble_spp_drop(void) {
+  ble_gap_conn_cancel();              // ends a connect() the VM task may be waiting in
+  bool locked = (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(3000)) == pdTRUE);
+  NimBLEClient *c = tc_spp_client;
+  tc_spp_service = nullptr;
+  tc_spp_client = nullptr;
+  if (c && locked) {
+    if (c->isConnected()) {
+      c->disconnect();
+      for (int i = 0; i < 20 && c->isConnected(); i++) { vTaskDelay(pdMS_TO_TICKS(25)); }
+    }
+    NimBLEDevice::deleteClient(c);
+  }
+  if (locked) { xSemaphoreGive(tc_spp_lock()); }
+}
+
 // BLOCKS on NimBLE's own connect timeout (a few seconds on failure) — call from
 // TaskLoop() only, same rule as sppConnect(). Reuses one NimBLEClient object across
 // reconnects instead of create/delete each time, to avoid churning NimBLE's small
 // client pool.
-int tc_ble_spp_connect(void) {
+static int tc_ble_spp_connect_locked(void) {
   if (!tc_spp.svc[0]) { return 0; }
   BLE_ESP32::BLEEnableUnsaved = 1;    // request NimBLE up, same as the other BLE entry points
   // ⚠️⚠️ CALL NOTHING IN NIMBLE WHILE THE HOST IS NOT UP. BLEEnableUnsaved only ASKS
@@ -257,16 +334,13 @@ int tc_ble_spp_connect(void) {
   // ⚠️ This sits deliberately AFTER the isInitialized() check above: called before the
   // host is up it grabs a non-existent mutex and crashes (Exception 28 — decoded with
   // the matching ELF; that is exactly how the first attempt at this failed).
-  ble_gap_disc_cancel();
-  vTaskDelay(pdMS_TO_TICKS(60));
-  NimBLEAddress addr(tc_spp.mac, tc_spp.addrtype);
-  const bool verbunden = tc_spp_client->connect(addr, true);
+  // (done in tc_ble_link_up(), together with the next point)
   // ⚠️ Re-allow scanning — but only by clearing the FLAG. Calling BLETaskStartScan()
   // belongs to the BLE task and crashes from here. Without this the BLE task keeps
   // believing its scan is running and never starts a new one: bleScan() then finds
   // nothing at all until the next reboot.
-  BLE_ESP32::BLERunningScan = 0;
-  if (!verbunden) {
+  if (!tc_ble_link_up(tc_spp_client, tc_spp.mac, tc_spp.addrtype)) {
+    if (tc_spp_fails < 255) { tc_spp_fails++; }
     // Same reasoning as in tc_ble_gatt_dump(): the return code is the difference
     // between "move it closer" and "the address type is wrong".
     int rc = tc_spp_client->getLastError();
@@ -280,7 +354,15 @@ int tc_ble_spp_connect(void) {
     tc_spp_client->disconnect();
     return 0;
   }
+  tc_spp_fails = 0;
   return 1;
+}
+
+int tc_ble_spp_connect(void) {
+  if (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(1000)) != pdTRUE) { return 0; }
+  int rc = tc_ble_spp_connect_locked();
+  xSemaphoreGive(tc_spp_lock());
+  return rc;
 }
 
 int tc_ble_spp_state(void) {
@@ -292,7 +374,7 @@ int tc_ble_spp_state(void) {
   return (tc_spp_client && tc_spp_client->isConnected() && tc_spp_service) ? 1 : 0;
 }
 
-int tc_ble_spp_sub(const char *chruuid) {
+static int tc_ble_spp_sub_locked(const char *chruuid) {
   if (!tc_spp_service || !chruuid) { return 0; }
   NimBLERemoteCharacteristic *c = tc_spp_service->getCharacteristic(chruuid);
   if (!c) { return 0; }
@@ -307,11 +389,18 @@ int tc_ble_spp_sub(const char *chruuid) {
   return 0;
 }
 
+int tc_ble_spp_sub(const char *chruuid) {
+  if (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(1000)) != pdTRUE) { return 0; }
+  int rc = tc_ble_spp_sub_locked(chruuid);
+  xSemaphoreGive(tc_spp_lock());
+  return rc;
+}
+
 // Writes without disconnecting — the whole point of this being a separate connection
 // from the one-shot client above. "response" (acked write) only when the characteristic
 // doesn't support write-without-response, mirroring how most UART-TX characteristics
 // are written in practice (unacked, for throughput).
-int tc_ble_spp_write(const char *chruuid, const uint8_t *buf, int len) {
+static int tc_ble_spp_write_locked(const char *chruuid, const uint8_t *buf, int len) {
   if (!tc_spp_service || !chruuid || !buf || len <= 0) { return 0; }
   NimBLERemoteCharacteristic *c = tc_spp_service->getCharacteristic(chruuid);
   if (!c || !(c->canWrite() || c->canWriteNoResponse())) { return 0; }
@@ -338,6 +427,13 @@ int tc_ble_spp_write(const char *chruuid, const uint8_t *buf, int len) {
   return 1;
 }
 
+int tc_ble_spp_write(const char *chruuid, const uint8_t *buf, int len) {
+  if (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(1000)) != pdTRUE) { return 0; }
+  int rc = tc_ble_spp_write_locked(chruuid, buf, len);
+  xSemaphoreGive(tc_spp_lock());
+  return rc;
+}
+
 int tc_ble_spp_available(void) {
   portENTER_CRITICAL(&tc_spp.mux);
   int n = (tc_spp.head - tc_spp.tail + TC_BLE_SPP_RING) % TC_BLE_SPP_RING;
@@ -358,8 +454,10 @@ int tc_ble_spp_read(uint8_t *out, int max) {
 }
 
 void tc_ble_spp_close(void) {
+  if (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(1000)) != pdTRUE) { return; }
   if (tc_spp_client && tc_spp_client->isConnected()) { tc_spp_client->disconnect(); }
   tc_spp_service = nullptr;
+  xSemaphoreGive(tc_spp_lock());
 }
 
 // One-shot: connect with a SHORT-LIVED client (not tc_spp_client — this must not disturb
@@ -367,7 +465,7 @@ void tc_ble_spp_close(void) {
 // characteristic with its R/W/N/I properties as text, disconnect, free the client.
 // Run this FIRST against any device whose UUIDs are unknown — which for a proprietary
 // UART-style profile is the normal case, there is no datasheet lookup for it.
-int tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max) {
+static int tc_ble_gatt_dump_locked(const uint8_t *mac, int addrtype, char *out, int max) {
   if (!mac || !out || max <= 0) { return 0; }
   out[0] = 0;
   BLE_ESP32::BLEEnableUnsaved = 1;
@@ -375,11 +473,16 @@ int tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max) {
     strlcpy(out, "BLE stack not up yet -- try again", max);
     return (int)strlen(out);
   }
+  // There are only CONFIG_BT_NIMBLE_MAX_CONNECTIONS (2) client slots, one of them may belong
+  // to the common BLE driver. So give back our own idle one; bleSppConnect() makes a new one.
+  if (tc_spp_client && !tc_spp_client->isConnected()) {
+    NimBLEDevice::deleteClient(tc_spp_client);
+    tc_spp_client = nullptr;
+  }
   NimBLEClient *c = NimBLEDevice::createClient();
   if (!c) { strlcpy(out, "no client slot free", max); return (int)strlen(out); }
-  NimBLEAddress addr(mac, (uint8_t)addrtype);
   int len = 0;
-  if (c->connect(addr, true)) {
+  if (tc_ble_link_up(c, mac, addrtype)) {
     for (auto *svc : c->getServices(true)) {
       len += snprintf(out + len, (len < max) ? (max - len) : 0, "SVC %s\n",
                        svc->getUUID().toString().c_str());
@@ -414,6 +517,15 @@ int tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max) {
   return len;
 }
 
+int tc_ble_gatt_dump(const uint8_t *mac, int addrtype, char *out, int max) {
+  if (!mac || !out || max <= 0) { return 0; }
+  out[0] = 0;
+  if (xSemaphoreTake(tc_spp_lock(), pdMS_TO_TICKS(1000)) != pdTRUE) { return 0; }
+  int len = tc_ble_gatt_dump_locked(mac, addrtype, out, max);
+  xSemaphoreGive(tc_spp_lock());
+  return len;
+}
+
 // ── GATT server (peripheral) — device-as-peripheral so a phone (central) connects ──
 // NimBLE server build + setValue/notify run on the MAIN task via tc_ble_srv_loop()
 // (hooked into xdrv_79 FUNC_EVERY_50_MSECOND); the VM bridge fns only set request
@@ -431,7 +543,17 @@ extern "C" {
 }
 
 static portMUX_TYPE tc_srv_mux = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t      s_srv_built_once = 0;   // GATT built once per boot; re-runs re-attach (reboot to reconfigure)
+static uint8_t      s_srv_built_once = 0;   // GATT built once per NimBLE start; re-runs re-attach (reboot to reconfigure)
+
+// NimBLEDevice::deinit(true) (BLE task) deletes the server with its service and characteristics,
+// the main task uses them in tc_ble_srv_loop(). tc_host_up is 1 only while NimBLE is completely
+// up; the lock lets a running tc_ble_srv_loop() finish before the objects go away.
+static volatile uint8_t tc_host_up = 0;
+static SemaphoreHandle_t tc_srv_lock(void) {
+  static StaticSemaphore_t buf;
+  static SemaphoreHandle_t lock = xSemaphoreCreateMutexStatic(&buf);
+  return lock;
+}
 
 struct tc_srv_chr_t {
   char     uuid[40];
@@ -506,6 +628,7 @@ int tc_ble_srv_char(const char *uuid, int props) {
   tc_srv.chr[i].props = np;
   tc_srv.chr[i].chr = nullptr;
   tc_srv.chr[i].wnew = 0; tc_srv.chr[i].wlen = 0; tc_srv.chr[i].set_req = 0;
+  tc_srv.chr[i].slen = 0;
   return i;
 }
 void tc_ble_srv_go(void)        { tc_srv.start_req = 1; }
@@ -532,7 +655,10 @@ void tc_ble_srv_set(int h, const uint8_t *buf, int len, int notify) {
   tc_srv.chr[h].slen = (uint8_t)len;
   tc_srv.chr[h].set_req = notify ? 2 : 1;                // applied on the main task (publish-last)
 }
-void tc_ble_srv_stop(void) { tc_srv.stop_req = 1; }
+void tc_ble_srv_stop(void) {
+  tc_srv.start_req = 0;   // also cancels a rebuild that waits for the end of a BLE restart
+  tc_srv.stop_req = 1;
+}
 
 // MAIN task: build the server once NimBLE is up; apply pending setValue/notify.
 
@@ -599,8 +725,42 @@ static void tc_ble_adv_loop(void) {
   tc_adv.until = millis() + tc_adv.ms;
 }
 
-void tc_ble_srv_loop(void) {
+// BLE task, just before NimBLEDevice::deinit(true).
+void tc_ble_host_down(void) {
+  tc_host_up = 0;                     // from here on tc_ble_srv_loop() does nothing
+  bool locked = (xSemaphoreTake(tc_srv_lock(), pdMS_TO_TICKS(3000)) == pdTRUE);
+  // built = 0 also keeps onDisconnect() from advertising again while the host stops.
+  if (tc_srv.built) {
+    tc_srv.built = 0;
+    if (!tc_srv.stop_req) { tc_srv.start_req = 1; }   // build it again once NimBLE is back
+  }
+  tc_srv.connected = 0;
+  tc_srv.server = nullptr;
+  tc_srv.service = nullptr;
+  for (int i = 0; i < TC_SRV_MAX_CHR; i++) { tc_srv.chr[i].chr = nullptr; }
+  s_srv_built_once = 0;
+  tc_adv.active = 0;
+  if (locked) { xSemaphoreGive(tc_srv_lock()); }
+  tc_ble_spp_drop();                  // TinyC's own client must not survive the deinit either
+}
+
+// BLE task, NimBLE is initialised (first start and every restart).
+void tc_ble_host_up(void) {
+  tc_srv.connected = 0;
+  tc_host_up = 1;
+}
+
+static void tc_ble_srv_loop_locked(void) {
   tc_ble_adv_loop();   // raw advertising (bleAdvRaw) shares this main-task tick
+  // An open link proves that BLE is alive. The connected peer stops advertising, so with no
+  // other device around the "no adverts for 120 s" watchdog would restart BLE and cut it.
+  // The same holds for a central connected to our server. And with BLEMode 1 nothing scans, so
+  // missing adverts say nothing about the health of BLE while the server runs. A server that
+  // only advertises next to the continuous scan stays under the watchdog: it is built again.
+  if (tc_ble_spp_state() || tc_srv.connected ||
+      (tc_srv.built && BLE_ESP32::BLEMode != BLE_ESP32::BLEModeRegularScan)) {
+    BLE_ESP32::BLEScanLastAdvertismentAt = esp_timer_get_time();
+  }
   if (tc_srv.stop_req) {
     tc_srv.stop_req = 0;
     if (tc_srv.built) {
@@ -628,11 +788,12 @@ void tc_ble_srv_loop(void) {
     // in the "configuring" state -> ble_gatts_add_svcs() (in service->start) is rejected with
     // BLE_HS_EBUSY and the characteristics never register. Quiesce GAP (esp. the scan) so the
     // reset in createServer() succeeds, then build + register the service.
+    BLE_ESP32::BLERunningScan = 1;                  // the BLE task must not start a scan meanwhile
     ble_gap_adv_stop();
     ble_gap_disc_cancel();
     ble_gatts_reset();
     tc_srv.server = NimBLEDevice::createServer();   // re-inits the default GAP/GATT services
-    tc_srv.server->setCallbacks(&tc_srv_server_cb);
+    tc_srv.server->setCallbacks(&tc_srv_server_cb, false);   // static object, ~NimBLEServer() must not delete it
     tc_srv.service = tc_srv.server->createService(NimBLEUUID(tc_srv.svc));
     for (int i = 0; i < tc_srv.nchr; i++) {
       NimBLECharacteristic *c = tc_srv.service->createCharacteristic(NimBLEUUID(tc_srv.chr[i].uuid), tc_srv.chr[i].props);
@@ -646,6 +807,14 @@ void tc_ble_srv_loop(void) {
     adv->addServiceUUID(tc_srv.service->getUUID());
     adv->enableScanResponse(true);
     adv->start();
+    // ble_gap_disc_cancel() raises no "scan complete" event. Without this the BLE task believed
+    // its scan was still running, never started another one, and the "no adverts for 120 s"
+    // watchdog restarted BLE two minutes after every server start.
+    BLE_ESP32::BLERunningScan = 0;
+    // After a BLE restart the characteristics are new: give them their last value back.
+    for (int i = 0; i < tc_srv.nchr; i++) {
+      if (tc_srv.chr[i].slen && !tc_srv.chr[i].set_req) { tc_srv.chr[i].set_req = 1; }
+    }
     tc_srv.built = 1; tc_srv.start_req = 0;
     s_srv_built_once = 1;
     AddLog(svc_ok ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR,
@@ -661,6 +830,13 @@ void tc_ble_srv_loop(void) {
     if (req == 2 && tc_srv.connected) { tc_srv.chr[i].chr->notify(); }
     tc_srv.chr[i].set_req = 0;
   }
+}
+
+void tc_ble_srv_loop(void) {
+  if (!tc_host_up) { return; }                       // NimBLE is not up, or just restarting
+  if (xSemaphoreTake(tc_srv_lock(), 0) != pdTRUE) { return; }
+  if (tc_host_up) { tc_ble_srv_loop_locked(); }
+  xSemaphoreGive(tc_srv_lock());
 }
 
 #endif  // USE_TINYC_BLE

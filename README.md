@@ -23,7 +23,7 @@ Eine ausführliche Anleitung dazu findet ihr auf meiner [Homepage](https://ottel
   - [Wie verwenden?](#wie-verwenden)
   - [Kompilieren](#kompilieren)
   - [Compile-Zeit reduzieren mit ccache (optional, aber sehr empfohlen)](#compile-zeit-reduzieren-mit-ccache-optional-aber-sehr-empfohlen)
-  - [Release-ZIPs erstellen mit `make_tasmota_zips_extended.sh`](#release-zips-erstellen-mit-make_tasmota_zips_extendedsh)
+  - [Release-ZIPs erstellen mit `make_release.sh`](#release-zips-erstellen-mit-make_releasesh)
 - [Testtools](#testtools)
 - [Debugging](#debugging)
   - [Log mitschreiben, wenn die Weboberfläche nicht erreichbar ist](#log-mitschreiben-wenn-die-weboberfläche-nicht-erreichbar-ist)
@@ -163,7 +163,7 @@ Wer neue Programme gleich in den Flash laden will: `TinyCFlash 1` (Standard ist 
 In der user_config_override.h findet ihr eine Liste mit Features/Treibern (#define bzw. #undef), die ich für meine ESP Tasmota Images/Firmware verwende und auf ottelo.jimdofree.com zum Download anbiete. Die hier hochgeladenen Dateien können euch dabei helfen, ein eigenes angepasstes Tasmota Image für euren ESP mit Gitpod (oder Visual Studio) zu erstellen, wenn ihr mit dem ESP ein Stromzähler über ein Lesekopf auslesen wollt (SML) oder eine smarte Steckdose mit Energiemessfunktion (SonOff, Gosund, Shelly) habt und ihr die Liniendiagramme (Google Chart Script) für den Verbrauch haben wollt. Das passende Script findet ihr in meinem anderen Repo https://github.com/ottelo9/tasmota-sml-script.  
 
 ### Wie verwenden?
-Die Dateien aus meinem Repo in euer Tasmota Projektverzeichnis (Tasmota 16.0.0.7) von Visual Studio Code kopieren und überschreiben!! Basis ist der offizielle [Tasmota Source](https://github.com/arendst/Tasmota), und zwar genau der Entwicklungsstand, den auch gemu verwendet: aktuell Commit [`4b7991798`](https://github.com/arendst/Tasmota/archive/4b799179817724507f32945329b3c4abb86176bf.zip) (16.0.0.7, 28.11.2026). Am besten in einen neuen, leeren Ordner entpacken, nicht über eine ältere Version kopieren - sonst bleiben dort gelöschte Dateien liegen. (Liste kann unvollständig sein)
+Die Dateien aus meinem Repo in euer Tasmota Projektverzeichnis (Tasmota 16.1.0.1) von Visual Studio Code kopieren und überschreiben!! Basis ist der offizielle [Tasmota Source](https://github.com/arendst/Tasmota), und zwar genau der Entwicklungsstand, den auch gemu verwendet: aktuell Commit [`f65945e25`](https://github.com/arendst/Tasmota/archive/f65945e255232c164fb843a9f5e5d0e24e08bb49.zip) (16.1.0.1, 27.12.2026). Am besten in einen neuen, leeren Ordner entpacken, nicht über eine ältere Version kopieren - sonst bleiben dort gelöschte Dateien liegen. (Liste kann unvollständig sein)
 
 **A) Meine Build-Konfiguration** (die braucht ihr immer)
 - TasmotaProjekt/`tasmota/user_config_override.h` — alle Features/Treiber (#define / #undef) + die `_tas`/`_tc`-Variantenlogik
@@ -188,7 +188,7 @@ Die Dateien aus meinem Repo in euer Tasmota Projektverzeichnis (Tasmota 16.0.0.7
 
 **D) Zum Flashen / Ausliefern**
 - [`tinyc_ide.html.gz`](https://github.com/ottelo9/tasmota-sml-script/blob/main/tinyc/tinyc_ide.html.gz) (in meiner Script-Repo) — die TinyC-IDE, kommt **nicht** ins Projektverzeichnis, sondern via File Upload auf den ESP (Tools > Manage File System)
-- `make_tasmota_zips_extended.sh` — packt nach dem Build die Release-ZIPs, siehe [unten](#release-zips-erstellen-mit-make_tasmota_zips_extendedsh)
+- `make_release.sh` — packt nach dem Build die Release-ZIPs, siehe [unten](#release-zips-erstellen-mit-make_releasesh)
 
 > **Hinweis:** Welche gemu2015-Commit-Version ich zuletzt übernommen habe, steht in [`gemu2015 Repo Update.txt`](gemu2015%20Repo%20Update.txt).
 
@@ -320,29 +320,31 @@ Im Build-Output erscheint außerdem direkt am Anfang:
 
 Tasmota's `platformio.ini` setzt `build_cache_dir = .cache` — das ist PIO's eigener Object-Cache (Stufe 1), unabhängig von ccache (Stufe 2). PIO-Cache greift bei **gleicher Env** (z.B. zweiter Build derselben `_tc`-Variante), ccache zusätzlich bei **Env-Wechsel** (`_tas` ↔ `_tc`). Beide aktiv lassen — sie ergänzen sich.
 
-### Release-ZIPs erstellen mit `make_tasmota_zips_extended.sh`
+### Release-ZIPs erstellen mit `make_release.sh`
 
-Nach dem Bauen aller Envs liegen die Firmware-Dateien (`*.bin`, `*.factory.bin`, `*.bin.gz`) in `Tasmota-xxx/build_output/firmware/ESP32/` bzw. `.../ESP8266/` (sortiert von `sort_firmware.py`, gleiche Aufteilung wie `ota_firmware/`). Das mitgelieferte [`make_tasmota_zips_extended.sh`](make_tasmota_zips_extended.sh) erstellt daraus die Release-ZIPs pro Plattform und Variante.
+Nach dem Bauen aller Envs liegen die Firmware-Dateien (`*.bin`, `*.factory.bin`, `*.bin.gz`) in `Tasmota-xxx/build_output/firmware/ESP32/` bzw. `.../ESP8266/` (sortiert von `sort_firmware.py`, gleiche Aufteilung wie `ota_firmware/`). Das mitgelieferte [`make_release.sh`](make_release.sh) erstellt daraus die Release-ZIPs pro Plattform und Variante.
 
 **Verwendung:**
 
 1. Script in das Firmware-Output-Verzeichnis kopieren:
    ```bash
-   cp /pfad/zu/tasmota-sml-images/make_tasmota_zips_extended.sh \
-      ~/Tasmota-16.0.0.7/build_output/firmware/
+   cp /pfad/zu/tasmota-sml-images/make_release.sh \
+      ~/Tasmota-16.1.0.1/build_output/firmware/
    ```
 
 2. Ins Verzeichnis wechseln und ausführen:
    ```bash
-   cd ~/Tasmota-16.0.0.7/build_output/firmware
-   chmod +x make_tasmota_zips_extended.sh
-   ./make_tasmota_zips_extended.sh
+   cd ~/Tasmota-16.1.0.1/build_output/firmware
+   chmod +x make_release.sh
+   ./make_release.sh
    ```
 
 3. Die ZIPs landen im Unterordner `tasmota_zips/`:
    - `tasmota8266_bundle_ottelo.zip` — alle ESP8266-Builds gebündelt + tasmota-minimal
    - `tasmota32<board>_ottelo_tas.zip` / `_tc.zip` — pro ESP32-Plattform jeweils zwei ZIPs (Scripter / TinyC), P4 Rev.3 nur TinyC, insgesamt 15 Stück
    - `tasmota32s3_dfr1154.zip` — das Kamera-Image (DFR1154)
+
+4. Zusätzlich legt das Script den Ordner `ota_firmware/` an, aufgeteilt wie in dieser Repo (`ESP32/*.bin`, `ESP8266/*.bin.gz`). Dessen Inhalt kann man direkt nach `tasmota-sml-images/ota_firmware/` kopieren.
 
 **Verhalten bei fehlenden Builds:** Wenn eine erwartete Datei fehlt (z.B. C6 oder P4 nicht gebaut), meldet das Script `FEHLER: Datei fehlt: …` und überspringt nur dieses eine ZIP — die anderen werden weiterhin erstellt.
 
@@ -531,4 +533,4 @@ Und natürlich beim restlichen [Tasmota Entwickler-Team](https://tasmota.github.
 
 Die Images sind Builds von Tasmota und stehen damit unter der [GPL-3.0](LICENSE).
 
-Der zugehörige Quelltext ist das offizielle [Tasmota](https://github.com/arendst/Tasmota) 16.0.0.7 (Commit `4b7991798`) plus die Overlay-Dateien dieser Repo. Die meisten Overlays stammen aus dem Zweig `universal` von [gemu2015/Sonoff-Tasmota](https://github.com/gemu2015/Sonoff-Tasmota); den genauen Commit nennt `gemu2015 Repo Update.txt`.
+Der zugehörige Quelltext ist das offizielle [Tasmota](https://github.com/arendst/Tasmota) 16.1.0.1 (Commit `f65945e25`) plus die Overlay-Dateien dieser Repo. Die meisten Overlays stammen aus dem Zweig `universal` von [gemu2015/Sonoff-Tasmota](https://github.com/gemu2015/Sonoff-Tasmota); den genauen Commit nennt `gemu2015 Repo Update.txt`.

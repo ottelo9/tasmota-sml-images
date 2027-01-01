@@ -63,10 +63,18 @@ const uint16_t HTTP_OTA_RESTART_RECONNECT_TIME = 10000;  // milliseconds - Allow
 #include "TasmotaWebServer.h"
 #include <DNSServer.h>
 
-#ifdef USE_UNISHOX_COMPRESSION
-  #include "./html_compressed/HTTP_HEADER1_ES6.h"
+#if defined(USE_CUSTOM_FAVICON) && defined(USE_UFILESYS)
+  #ifdef USE_UNISHOX_COMPRESSION
+    #include "./html_compressed/HTTP_HEADER1_FAVICON_ES6.h"
+  #else
+    #include "./html_uncompressed/HTTP_HEADER1_FAVICON_ES6.h"
+  #endif
 #else
-  #include "./html_uncompressed/HTTP_HEADER1_ES6.h"
+  #ifdef USE_UNISHOX_COMPRESSION
+    #include "./html_compressed/HTTP_HEADER1_ES6.h"
+  #else
+    #include "./html_uncompressed/HTTP_HEADER1_ES6.h"
+  #endif
 #endif
 
 const char HTTP_SCRIPT_COUNTER[] PROGMEM =
@@ -788,6 +796,7 @@ void WifiManagerBegin(bool reset_only) {
 #endif
 static uint32_t ws_send_t0 = 0;     // millis() at which the current response started sending
 static bool ws_send_armed = false;  // budget anchored for the request being handled
+static bool ws_send_cut = false;    // cut-off of the current response already logged
 #include <lwip/sockets.h>   // setsockopt / SOL_SOCKET / SO_SNDTIMEO for the per-send cap in
                             // WSSendBudgetArm -- self-sufficient (not every device config pulls
                             // lwip sockets in transitively; e.g. a build without USE_FTP)
@@ -805,6 +814,7 @@ void WSSendBudgetArm(void) {
   }
   ws_send_t0 = millis();
   ws_send_armed = true;
+  ws_send_cut = false;
 }
 #endif  // ESP32
 
@@ -832,6 +842,48 @@ bool WebAuthenticate(void) {
 
 /*-------------------------------------------------------------------------------------------*/
 
+// Referer host (uppercase, port removed) must be exactly the hostname, hostname.local or the IP address
+bool HttpRefererHostMatch(const String &host, const char *hostname, const String &localip) {
+  if (host.equals(localip)) { return true; }
+  String name = hostname;
+  name.toUpperCase();
+  if (host.equals(name)) { return true; }
+  name += F(".LOCAL");             // mDNS
+  return host.equals(name);
+}
+
+// Check the Referer is a page of this device, to block cross-site requests (CSRF)
+// Fix GHSA-v6w4-vfv4-g4jr and GHSA-x878-qm9j-7jcf
+bool HttpCheckReferer(void) {
+  if (Settings->flag5.disable_referer_chk || WifiIsInManagerMode()) {  // SetOption128 - DISABLE_REFERER_CHK - (Web) Allow access without referer check
+    return true;
+  }
+  String referer = Webserver->header(F("Referer"));  // http://demo/? or http://192.168.2.153/? or http://demo.local:8080/?
+  String host = referer;
+  host.toUpperCase();
+  if (host.startsWith(F("HTTP://"))) {
+    host.remove(0, 7);
+    host.remove(strcspn(host.c_str(), "/?#"));   // Keep host[:port] only
+    if (host.indexOf('@') < 0) {   // Browsers never send user info, refuse it
+      int32_t colon = host.indexOf(':');
+      if (colon >= 0) { host.remove(colon); }   // Ignore port
+      // TODO rework if IPv6
+      if (host.length()) {
+        if (HttpRefererHostMatch(host, TasmotaGlobal.hostname, WiFi.localIP().toString())) {
+          return true;
+        }
+#if defined(ESP32) && defined(USE_ETHERNET)
+        if (HttpRefererHostMatch(host, EthernetHostname(), EthernetLocalIP().toString())) {
+          return true;
+        }
+#endif  // USE_ETHERNET
+      }
+    }
+  }
+  AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_HTTP "Referer '%s' denied. Use 'SO128 1' for HTTP API commands. 'Webpassword' is recommended."), referer.c_str());
+  return false;
+}
+
 bool HttpCheckPriviledgedAccess(bool autorequestauth = true) {
   if (HTTP_USER == Web.state) {
     HandleRoot();
@@ -841,40 +893,7 @@ bool HttpCheckPriviledgedAccess(bool autorequestauth = true) {
     Webserver->requestAuthentication();
     return false;
   }
-
-  if (!Settings->flag5.disable_referer_chk && !WifiIsInManagerMode()) {
-    String referer = Webserver->header(F("Referer"));  // http://demo/? or http://192.168.2.153/?
-    if (referer.length()) {
-      referer.toUpperCase();
-      String hostname = TasmotaGlobal.hostname;
-      hostname.toUpperCase();
-      hostname += "/";   // Fix GHSA-v6w4-vfv4-g4jr
-      String localip = WiFi.localIP().toString();
-      localip += "/";    // Fix GHSA-v6w4-vfv4-g4jr
-      // TODO rework if IPv6
-      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(localip) == 7)) {
-        return true;
-      }
-#if defined(ESP32) && defined(USE_ETHERNET)
-      hostname = EthernetHostname();
-      hostname.toUpperCase();
-      hostname += "/";   // Fix GHSA-v6w4-vfv4-g4jr
-      localip = EthernetLocalIP().toString();
-      localip += "/";    // Fix GHSA-v6w4-vfv4-g4jr
-      // TODO rework if IPv6
-      if ((referer.indexOf(hostname) == 7) || (referer.indexOf(localip) == 7)) {
-        return true;
-      }
-#endif  // USE_ETHERNET
-    }
-    AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_HTTP "Referer '%s' denied. Use 'SO128 1' for HTTP API commands. 'Webpassword' is recommended."), referer.c_str());
-    return false;
-  } else {
-#if defined(USE_MI_ESP32) && !defined(USE_BLE_ESP32)
-    MI32suspendScanTask();
-#endif // defined(USE_MI_ESP32) && !defined(USE_BLE_ESP32)
-    return true;
-  }
+  return HttpCheckReferer();
 }
 
 #ifdef USE_CORS
@@ -937,6 +956,12 @@ void WSContentBegin(int code, int ctype) {
   WSSendBudgetArm();                               // see PollDnsWebserver
 #endif
   WSHeaderSend();
+#ifdef USE_WEBSERVER_KEEPALIVE
+  // Keep the connection open for the next request (#25361, ESP8266 core with keepAlive()).
+  // GET only, so no request body is left unread. Not for event streams, which end with the
+  // connection, nor in WifiManager mode (captive portal clients)
+  Webserver->setKeepAlive((HTTP_GET == Webserver->method()) && (CT_STREAM != ctype) && !WifiIsInManagerMode());
+#endif  // USE_WEBSERVER_KEEPALIVE
   Webserver->setContentLength(CONTENT_LENGTH_UNKNOWN);
   WSSend(code, ctype, "");                         // Signal start of chunked content
   Web.chunk_buffer = "";
@@ -963,10 +988,15 @@ void _WSContentSend(const char* content, size_t size) {  // Lowest level sendCon
   // each individual write; this bounds the sum. Inert for normal fast clients (a full
   // page sends in well under the budget, so this never fires).
   if ((uint32_t)(millis() - ws_send_t0) > WS_SEND_BUDGET_MS) {
+    if (!ws_send_cut) {                            // Once per response, the rest of the page still runs through here
+      ws_send_cut = true;
+      AddLog(LOG_LEVEL_INFO, PSTR(D_LOG_HTTP "Page %s cut off, sending took longer than %d ms"), Webserver->uri().c_str(), WS_SEND_BUDGET_MS);
+    }
     Webserver->client().stop();
     return;
   }
 #endif
+  if (Webserver->isKeepAlive() && !Webserver->isChunked()) { return; }  // Persistent response already ended, content would corrupt the next one
   Webserver->sendContent(content, size);
 
   SHOW_FREE_MEM(PSTR("WSContentSend"));
@@ -1330,6 +1360,11 @@ void WSContentEnd(void) {
 #endif  // ESP32
   }
 
+  // Persistent connection: the response is complete, the core serves the next request on
+  // this connection. Unread data now belongs to that request, so it must not be discarded.
+  // A failed write cleared keep-alive and closed the client in the core.
+  if (Webserver->isKeepAlive() && Webserver->client().connected()) { return; }
+
   // Discard unread request data (e.g. a CRLF after a POST body). lwIP sends a RST instead
   // of a FIN when closing with unread received data, and the client then drops the end
   // of the response. Bounded so a client that keeps sending cannot hold us here.
@@ -1554,7 +1589,7 @@ void HandleRoot(void) {
   if (CaptivePortal()) { return; }  // If captive portal redirect instead of displaying the page.
 #endif  // NO_CAPTIVE_PORTAL
 
-  if (Webserver->hasArg(F("rst"))) {
+  if (Webserver->hasArg(F("rst")) && HttpCheckReferer()) {  // Fix GHSA-x878-qm9j-7jcf
     WebRestart(0);
     return;
   }
@@ -1925,106 +1960,109 @@ bool HandleRootStatusRefresh(void) {
 
 #ifndef FIRMWARE_MINIMAL
 
-  #ifdef USE_SCRIPT_WEB_DISPLAY
-    Script_Check_HTML_Setvars();
-  #endif
-
   char tmp[8];                       // WebGetArg numbers only
   char svalue[32];                   // Command and number parameter
   char webindex[5];                  // WebGetArg name
 
-  WebGetArg(PSTR("o"), tmp, sizeof(tmp));  // 1 - 32 Device number for button Toggle or Fanspeed
-  if (strlen(tmp)) {
-    ShowWebSource(SRC_WEBGUI);
-    uint32_t device = atoi(tmp);
-#ifdef USE_SONOFF_IFAN
-    if (IsModuleIfan()) {
-      if (device < 2) {
-        ExecuteCommandPower(1, POWER_TOGGLE, SRC_IGNORE);
-      } else {
-        snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_FANSPEED " %d"), device -2);
-        ExecuteCommand(svalue, SRC_WEBGUI);
-      }
-    } else {
-#endif  // USE_SONOFF_IFAN
-#ifdef USE_SHUTTER
-      int32_t ShutterWebButton;
-      if (ShutterWebButton = IsShutterWebButton(device)) {
-        snprintf_P(svalue, sizeof(svalue), PSTR("ShutterPosition%d %s"), abs(ShutterWebButton), (ShutterWebButton>0) ? PSTR(D_CMND_SHUTTER_STOPOPEN) : PSTR(D_CMND_SHUTTER_STOPCLOSE));
-        ExecuteWebCommand(svalue);
-      } else {
-#endif  // USE_SHUTTER
-        ExecuteCommandPower(device, POWER_TOGGLE, SRC_IGNORE);
-#ifdef USE_SHUTTER
-      }
-#endif  // USE_SHUTTER
-#ifdef USE_SONOFF_IFAN
-    }
-#endif  // USE_SONOFF_IFAN
-  }
-#ifdef USE_LIGHT
-  WebGetArg(PSTR("d0"), tmp, sizeof(tmp));  // 0 - 100 Dimmer value
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_DIMMER " %s"), tmp);
-    ExecuteWebCommand(svalue);
-  }
-  WebGetArg(PSTR("w0"), tmp, sizeof(tmp));  // 0 - 100 White value
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_WHITE " %s"), tmp);
-    ExecuteWebCommand(svalue);
-  }
-  uint32_t light_device = LightDevice();    // Channel number offset
-  uint32_t light_devices = LightDevices();  // Number of channels
-  for (uint32_t j = 0; j < light_devices; j++) {
-    snprintf_P(webindex, sizeof(webindex), PSTR("e%d"), j +1);
-    WebGetArg(webindex, tmp, sizeof(tmp));  // 0 - 100 percent
+  // State changing arguments only from a page of this device - Fix GHSA-x878-qm9j-7jcf
+  if ((Webserver->args() > 1) && HttpCheckReferer()) {
+#ifdef USE_SCRIPT_WEB_DISPLAY
+    Script_Check_HTML_Setvars();
+#endif  // USE_SCRIPT_WEB_DISPLAY
+
+    WebGetArg(PSTR("o"), tmp, sizeof(tmp));  // 1 - 32 Device number for button Toggle or Fanspeed
     if (strlen(tmp)) {
-      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_CHANNEL "%d %s"), j +light_device, tmp);
+      ShowWebSource(SRC_WEBGUI);
+      uint32_t device = atoi(tmp);
+#ifdef USE_SONOFF_IFAN
+      if (IsModuleIfan()) {
+        if (device < 2) {
+          ExecuteCommandPower(1, POWER_TOGGLE, SRC_IGNORE);
+        } else {
+          snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_FANSPEED " %d"), device -2);
+          ExecuteCommand(svalue, SRC_WEBGUI);
+        }
+      } else {
+#endif  // USE_SONOFF_IFAN
+#ifdef USE_SHUTTER
+        int32_t ShutterWebButton;
+        if (ShutterWebButton = IsShutterWebButton(device)) {
+          snprintf_P(svalue, sizeof(svalue), PSTR("ShutterPosition%d %s"), abs(ShutterWebButton), (ShutterWebButton>0) ? PSTR(D_CMND_SHUTTER_STOPOPEN) : PSTR(D_CMND_SHUTTER_STOPCLOSE));
+          ExecuteWebCommand(svalue);
+        } else {
+#endif  // USE_SHUTTER
+          ExecuteCommandPower(device, POWER_TOGGLE, SRC_IGNORE);
+#ifdef USE_SHUTTER
+        }
+#endif  // USE_SHUTTER
+#ifdef USE_SONOFF_IFAN
+      }
+#endif  // USE_SONOFF_IFAN
+    }
+#ifdef USE_LIGHT
+    WebGetArg(PSTR("d0"), tmp, sizeof(tmp));  // 0 - 100 Dimmer value
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_DIMMER " %s"), tmp);
       ExecuteWebCommand(svalue);
     }
-  }
-  WebGetArg(PSTR("t0"), tmp, sizeof(tmp));  // 153 - 500 Color temperature
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_COLORTEMPERATURE " %s"), tmp);
-    ExecuteWebCommand(svalue);
-  }
-  WebGetArg(PSTR("h0"), tmp, sizeof(tmp));  // 0 - 359 Hue value
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_HSBCOLOR  "1 %s"), tmp);
-    ExecuteWebCommand(svalue);
-  }
-  WebGetArg(PSTR("n0"), tmp, sizeof(tmp));  // 0 - 99 Saturation value
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_HSBCOLOR  "2 %s"), tmp);
-    ExecuteWebCommand(svalue);
-  }
+    WebGetArg(PSTR("w0"), tmp, sizeof(tmp));  // 0 - 100 White value
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_WHITE " %s"), tmp);
+      ExecuteWebCommand(svalue);
+    }
+    uint32_t light_device = LightDevice();    // Channel number offset
+    uint32_t light_devices = LightDevices();  // Number of channels
+    for (uint32_t j = 0; j < light_devices; j++) {
+      snprintf_P(webindex, sizeof(webindex), PSTR("e%d"), j +1);
+      WebGetArg(webindex, tmp, sizeof(tmp));  // 0 - 100 percent
+      if (strlen(tmp)) {
+        snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_CHANNEL "%d %s"), j +light_device, tmp);
+        ExecuteWebCommand(svalue);
+      }
+    }
+    WebGetArg(PSTR("t0"), tmp, sizeof(tmp));  // 153 - 500 Color temperature
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_COLORTEMPERATURE " %s"), tmp);
+      ExecuteWebCommand(svalue);
+    }
+    WebGetArg(PSTR("h0"), tmp, sizeof(tmp));  // 0 - 359 Hue value
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_HSBCOLOR  "1 %s"), tmp);
+      ExecuteWebCommand(svalue);
+    }
+    WebGetArg(PSTR("n0"), tmp, sizeof(tmp));  // 0 - 99 Saturation value
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR(D_CMND_HSBCOLOR  "2 %s"), tmp);
+      ExecuteWebCommand(svalue);
+    }
 #endif  // USE_LIGHT
 #ifdef USE_SHUTTER
-  for (uint32_t j = 1; j <= TasmotaGlobal.shutters_present; j++) {
-    uint8_t percent;
-    snprintf_P(webindex, sizeof(webindex), PSTR("u%d"), j);
-    WebGetArg(webindex, tmp, sizeof(tmp));  // 0 - 100 percent
-    percent = atoi(tmp);
-    if (strlen(tmp)) {
-      snprintf_P(svalue, sizeof(svalue), PSTR("ShutterPosition%d %d"), j, (ShutterGetOptions(j-1) & 1) ? 100 - percent : percent);
-      ExecuteWebCommand(svalue);
+    for (uint32_t j = 1; j <= TasmotaGlobal.shutters_present; j++) {
+      uint8_t percent;
+      snprintf_P(webindex, sizeof(webindex), PSTR("u%d"), j);
+      WebGetArg(webindex, tmp, sizeof(tmp));  // 0 - 100 percent
+      percent = atoi(tmp);
+      if (strlen(tmp)) {
+        snprintf_P(svalue, sizeof(svalue), PSTR("ShutterPosition%d %d"), j, (ShutterGetOptions(j-1) & 1) ? 100 - percent : percent);
+        ExecuteWebCommand(svalue);
+      }
     }
-  }
 #endif  // USE_SHUTTER
 #ifdef USE_ZIGBEE
-  WebGetArg(PSTR("zbj"), tmp, sizeof(tmp));
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR("ZbPermitJoin"));
-    ExecuteWebCommand(svalue);
-  }
-  WebGetArg(PSTR("zbr"), tmp, sizeof(tmp));
-  if (strlen(tmp)) {
-    snprintf_P(svalue, sizeof(svalue), PSTR("ZbMap"));
-    ExecuteWebCommand(svalue);
-  }
+    WebGetArg(PSTR("zbj"), tmp, sizeof(tmp));
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR("ZbPermitJoin"));
+      ExecuteWebCommand(svalue);
+    }
+    WebGetArg(PSTR("zbr"), tmp, sizeof(tmp));
+    if (strlen(tmp)) {
+      snprintf_P(svalue, sizeof(svalue), PSTR("ZbMap"));
+      ExecuteWebCommand(svalue);
+    }
 #endif // USE_ZIGBEE
 
-  XsnsXdrvCall(FUNC_WEB_GET_ARG);
+    XsnsXdrvCall(FUNC_WEB_GET_ARG);
+  }
 
 #ifdef USE_WEB_SSE
   WSContentBegin(200, CT_STREAM);
@@ -2457,11 +2495,7 @@ uint16_t WebGetGpioArg(uint32_t i) {
 
 void TemplateSaveSettings(void) {
   char tmp[TOPSZ];                                      // WebGetArg NAME and GPIO/BASE/FLAG byte value
-#ifdef ESP8266
-  char command[300];                                    // Template command string
-#else
-  char command[500];                                    // Template command string supporting P4 (55 GPIOs)
-#endif
+  char command[TOPSZ + 60 + (MAX_GPIO_PIN * 6)];        // Template command string
 
   WebGetArg(PSTR("s1"), tmp, sizeof(tmp));              // NAME
   snprintf_P(command, sizeof(command), PSTR(D_CMND_TEMPLATE " {\"" D_JSON_NAME "\":\"%s\",\"" D_JSON_ARCH "\":\"%s\",\"" D_JSON_GPIO "\":["), tmp, ArchName().c_str());
@@ -2703,6 +2737,9 @@ void HandleWifiConfiguration(void) {
 #ifdef USE_EMULATION
       UdpDisconnect();
 #endif  // USE_EMULATION
+#ifdef ESP32
+      uint32_t scan_begin = millis();
+#endif  // ESP32
       int n = WiFi.scanNetworks(true);
 #ifdef ESP32
       // The driver refuses to start a scan while the station is connecting (esp_wifi_scan_start fails at
@@ -2724,6 +2761,11 @@ void HandleWifiConfiguration(void) {
         n = WiFi.scanComplete();
       }
       if (n < 0) { n = 0; }  // Scan failed or took too long: show the page without the list of networks
+#ifdef ESP32
+      // The scan is not sending time. With BLE active it takes about 9 seconds, which used up
+      // WS_SEND_BUDGET_MS, so the connection was dropped and the page stayed empty.
+      ws_send_t0 += millis() - scan_begin;
+#endif  // ESP32
       AddLog(LOG_LEVEL_DEBUG, PSTR(D_LOG_WIFI D_SCAN_DONE));
 
       if (0 == n) {
@@ -3704,8 +3746,17 @@ void HandleUploadLoop(void) {
   static bool upload_error_signalled;
 
   if (!WebAuthenticate()) { return; }
-  if (!HttpCheckPriviledgedAccess(false)) { return; }
+  HTTPUpload& upload = Webserver->upload();
+  // Always clean up an aborted upload as its referer no longer matches once Wi-Fi is lost
+  if ((UPLOAD_FILE_ABORTED != upload.status) && !HttpCheckPriviledgedAccess(false)) { return; }
   if (UPL_NONE == Web.upload_file_type) { return; }  // Invalid or no file type so bail out
+
+  if (UPLOAD_FILE_START == upload.status) {
+    // Clear error and update left by a previous upload that never reached HandleUploadDone
+    Web.upload_error = 0;
+    upload_error_signalled = false;
+    if (Update.isRunning()) { Update.end(); }
+  }
 
   if (Web.upload_error) {
     if (!upload_error_signalled) {
@@ -3721,12 +3772,8 @@ void HandleUploadLoop(void) {
     return;
   }
 
-  HTTPUpload& upload = Webserver->upload();
-
   // ***** Step1: Start upload file
   if (UPLOAD_FILE_START == upload.status) {
-    Web.upload_error = 0;
-    upload_error_signalled = false;
     char tmp[16];
     
     WebGetArg("fsz", tmp, sizeof(tmp));                    // filesize
@@ -4094,11 +4141,13 @@ void HandleHttpCommand(void) {
     char* line;
     size_t len;
     while (GetLog(TasmotaGlobal.templog_level, &index, &line, &len)) {
-      // [14:49:36.123 MQTT: stat/wemos5/RESULT = {"POWER":"OFF"}] > [{"POWER":"OFF"}]
+      // '14:49:36.123 MQT: stat/wemos5/RESULT = {"POWER":"OFF"}' > '{"POWER":"OFF"}'
       char* JSON = (char*)memchr(line, '{', len);
-      if (JSON) {  // Is it a JSON message (and not only [15:26:08 MQT: stat/wemos5/POWER = O])
+      if (JSON) {  // Is it a JSON message (and not only '15:26:08 MQT: stat/wemos5/POWER = O')
+        size_t JSONofs = JSON - line;
+        if (len < JSONofs + 3) { continue; }  // GHSA-7vxx-659p-gvh7: '{' too close to end of line (e.g. 'RSL: x = {') - avoid unsigned underflow
         if (cflg) { WSContentSend_P(PSTR(",")); }
-        uint32_t JSONlen = len - (JSON - line) -3;
+        uint32_t JSONlen = len - JSONofs -3;
         for( ++JSON ; JSONlen && JSON[JSONlen] != '}' ; JSONlen-- );
         WSContentSend(JSON, JSONlen);
         cflg = true;

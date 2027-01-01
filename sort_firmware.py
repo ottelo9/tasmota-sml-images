@@ -5,7 +5,7 @@
 # (<env>.bin, <env>.factory.bin, <env>.bin.gz) into ESP32/ or ESP8266/ below it,
 # the same layout as ota_firmware/ in this repo. Listed last in extra_scripts,
 # so its post action runs after the others on firmware.bin.
-# make_tasmota_zips_extended.sh finds the files in either place.
+# make_release.sh finds the files in either place.
 Import("env")
 import os
 import sys

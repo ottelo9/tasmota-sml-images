@@ -168,5 +168,43 @@ done
 files=("tasmota32s3_dfr1154.bin" "tasmota32s3_dfr1154.factory.bin")
 create_zip "tasmota32s3_dfr1154.zip" "${files[@]}" || true
 
+# =============================================================================
+# OTA-Ordner: dieselbe Aufteilung wie ota_firmware/ in der Repo (ESP32/*.bin,
+# ESP8266/*.bin.gz), damit man ihn einfach drueberkopieren kann. Wird jedes Mal
+# neu angelegt; fehlende Images werden nur gemeldet.
+# =============================================================================
+OTA_DIR="ota_firmware"
+rm -rf "$OTA_DIR"
+mkdir -p "$OTA_DIR/ESP32" "$OTA_DIR/ESP8266"
+echo ""
+echo "=== OTA-Ordner $OTA_DIR ==="
+
+ota_copy() {            # $1 = Zielordner, $2 = Datei, $3 = 1 wenn optional (still ueberspringen)
+    local src
+    src="$(find_fw "$2")"
+    if [ -f "$src" ]; then
+        cp -p "$src" "$OTA_DIR/$1/"
+        echo "  $1/$2"
+    elif [ "${3:-0}" != 1 ]; then
+        echo "  FEHLT: $2"
+    fi
+}
+
+for board in "${ESP32_BOARDS[@]}"; do
+    for variant in tas tc; do
+        if [ "$variant" = tas ] && [[ "$TC_ONLY" == *" $board "* ]]; then continue; fi
+        ota_copy ESP32 "${board}_${variant}.bin"
+    done
+done
+# Sonder-Images: ihre OTA_URL zeigt ebenfalls auf ota_firmware/ESP32/ (nur wenn gebaut)
+for f in tasmota32s3_dfr1154.bin tasmota32s3_marsrelay.bin tasmota32s3opi_marsrelay.bin; do
+    ota_copy ESP32 "$f" 1
+done
+for f in tasmota-minimal tasmota1m_ottelo_tas tasmota1m_energy_ottelo_tas \
+         tasmota1m_shelly_ottelo_tas tasmota1m_ct002_ottelo_tas tasmota4m_ottelo_tas; do
+    ota_copy ESP8266 "$f.bin.gz"
+done
+
 echo ""
 echo "Fertig! ZIP-Dateien (falls erfolgreich) liegen im Ordner: $OUTPUT_DIR"
+echo "OTA-Images liegen in: $OTA_DIR (Inhalt nach tasmota-sml-images/ota_firmware kopieren)"
