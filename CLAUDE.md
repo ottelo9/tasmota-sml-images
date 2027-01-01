@@ -138,6 +138,11 @@ Ours on top of gemu's files (re-check on every adoption):
 - `xdrv_79_esp32_ble.ino`: plain gemu copy since 16.1.0.1 (his BLE-restart changes, needed by
   `xdrv_79_tinyc_ble_glue.ino`; the images build without BT anyway).
 - `tasmota.ino`: gemu's file (eBUS safeboot block, only with `SAFEBOOT_EBUS_TX_IDLE_GPIO`) with `image_name[64]`.
+- `user_config_override.h` top: `#ifdef ESP8266 typedef void *SemaphoreHandle_t;` - since gemu
+  c6fc26887 the ESP8266 builds (no TinyC) stopped with "'SemaphoreHandle_t' does not name a type"
+  (prototypes of `tc_vm_lock`/`tc_vm_lock_ms` from PlatformIO's .ino converter, which ignores
+  `#ifdef`; suspected, the converted file is deleted after the build). Reported to gemu 01.01.2027;
+  drop it once his `xdrv_124_tinyc.ino` handles it.
 Not taken from gemu: `platformio_tasmota32.ini` (his Berry/LVGL lib_ignore and
 build tweaks; our envs have their own), `boards/esp32c6cdc.json` (no env uses it),
 `xdrv_127_espsdr.ino` (ESP-SDR, only with `-DUSE_ESP_SDR`), and Theo's ESP32-S31

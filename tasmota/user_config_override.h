@@ -20,6 +20,13 @@
 #ifndef _USER_CONFIG_OVERRIDE_H_
 #define _USER_CONFIG_OVERRIDE_H_
 
+// ESP8266: PlatformIO's .ino converter ignores #ifdef and emits prototypes for TinyC's
+// tc_vm_lock()/tc_vm_lock_ms(SemaphoreHandle_t ...) although TinyC is not built there.
+// The type is unknown without FreeRTOS -> "'SemaphoreHandle_t' does not name a type".
+#ifdef ESP8266
+typedef void *SemaphoreHandle_t;
+#endif
+
 /*****************************************************************************************************\
  * USAGE:
  *   To modify the stock configuration without changing the my_user_config.h file:
