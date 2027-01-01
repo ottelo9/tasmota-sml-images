@@ -809,8 +809,8 @@ static bool tc_bootloop_detected(void) {
   // is by definition NOT a crash-loop. Don't trip on it, and proactively
   // clear any stale marker so a sequential `Restart 1` (esp. right
   // after an OTA flash, when Tasmota also reports "settings reset")
-  // can never disable autoexec. Crash resets (PANIC/WDT/BROWNOUT) and
-  // power-on (handled by the QPC counter) still go through detection.
+  // can never disable autoexec. Crash resets (PANIC/WDT) still go
+  // through detection; power-on and brownout see Fix D below.
   if (esp_reset_reason() == ESP_RST_SW) {
     tc_bootloop_marker_delete();
     return false;
@@ -825,6 +825,18 @@ static bool tc_bootloop_detected(void) {
     UpdateQuickPowerCycle(false);                      // clear the OTA's QPC inflation
     tc_bootloop_marker_delete();
     return false;
+  }
+  // Fix D: a loss of power is not a crash. When the supply goes away in the first
+  // TC_BOOT_STABLE_S seconds (car USB port while cranking, a loose plug, two mains
+  // failures in a row) the marker is left behind although no script did anything
+  // wrong. Drop it, but go on with the checks below: several power cycles of < 8 s
+  // in a row still trip the QPC counter.
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_POWERON || rr == ESP_RST_BROWNOUT) {
+    if (tc_bootloop_marker_present()) {
+      tc_bootloop_marker_delete();
+      AddLog(LOG_LEVEL_INFO, PSTR("TCC: Last start ended with a loss of power, autoexec stays on"));
+    }
   }
 #endif
   if (tc_bootloop_marker_present()) return true;       // primary: filesystem marker

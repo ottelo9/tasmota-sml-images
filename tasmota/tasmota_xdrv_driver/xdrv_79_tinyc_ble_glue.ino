@@ -210,7 +210,10 @@ void tc_ble_spp_target(const uint8_t *mac, int addrtype, const char *svc) {
 
 // tc_spp_client is used by the VM task, but a BLE restart (BLE task) has to delete it.
 // This lock keeps the two apart; take it with a timeout, never forever.
-static SemaphoreHandle_t tc_spp_lock(void) {
+// "static inline", not "static": with three words in front of the name PROTOTYPE_RE does not
+// match. Else the prototype breaks builds without FreeRTOS (ESP8266: 'SemaphoreHandle_t'
+// does not name a type, Hans 01.01.2027). The same goes for tc_srv_lock() below.
+static inline SemaphoreHandle_t tc_spp_lock(void) {
   static StaticSemaphore_t buf;
   static SemaphoreHandle_t lock = xSemaphoreCreateMutexStatic(&buf);
   return lock;
@@ -549,7 +552,7 @@ static uint8_t      s_srv_built_once = 0;   // GATT built once per NimBLE start;
 // the main task uses them in tc_ble_srv_loop(). tc_host_up is 1 only while NimBLE is completely
 // up; the lock lets a running tc_ble_srv_loop() finish before the objects go away.
 static volatile uint8_t tc_host_up = 0;
-static SemaphoreHandle_t tc_srv_lock(void) {
+static inline SemaphoreHandle_t tc_srv_lock(void) {
   static StaticSemaphore_t buf;
   static SemaphoreHandle_t lock = xSemaphoreCreateMutexStatic(&buf);
   return lock;
